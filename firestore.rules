@@ -1,0 +1,136 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Default-deny catch-all safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.uid is string
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.defaultFps is number
+        && data.defaultFps >= 24
+        && data.defaultFps <= 60
+        && data.defaultAspectRatio is string
+        && data.defaultAspectRatio in ['16:9', '9:16', '1:1', '4:5']
+        && data.defaultPreviewQuality is string
+        && data.defaultPreviewQuality in ['quarter', 'half', 'full']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCloudProject(data, projectId) {
+      return data.id is string
+        && isValidId(data.id)
+        && data.id == projectId
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 120
+        && data.fps is number
+        && data.fps >= 12
+        && data.fps <= 120
+        && data.width is number
+        && data.width >= 128
+        && data.width <= 4096
+        && data.height is number
+        && data.height >= 128
+        && data.height <= 4096
+        && data.aspectRatio is string
+        && data.aspectRatio in ['16:9', '9:16', '1:1', '4:5', 'custom']
+        && data.clipCount is number
+        && data.clipCount >= 0
+        && data.clipCount <= 500
+        && data.durationSec is number
+        && data.durationSec >= 0
+        && data.durationSec <= 7200
+        && data.timeline is map
+        && data.timeline.keys().size() <= 20
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Owner-only private user profile & studio preferences (PII isolated)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && incoming().keys().hasAll(['uid', 'displayName', 'email', 'defaultFps', 'defaultAspectRatio', 'defaultPreviewQuality', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'displayName', 'email', 'defaultFps', 'defaultAspectRatio', 'defaultPreviewQuality', 'createdAt', 'updatedAt'])
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'defaultFps', 'defaultAspectRatio', 'defaultPreviewQuality', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // Owner-only cloud synced video projects (metadata + compact timeline)
+    match /projects/{projectId} {
+      allow get: if isSignedIn()
+        && isValidId(projectId)
+        && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn()
+        && existing().ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(projectId)
+        && incoming().keys().hasAll(['id', 'ownerId', 'name', 'fps', 'width', 'height', 'aspectRatio', 'clipCount', 'durationSec', 'timeline', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['id', 'ownerId', 'name', 'fps', 'width', 'height', 'aspectRatio', 'clipCount', 'durationSec', 'timeline', 'createdAt', 'updatedAt'])
+        && isValidCloudProject(incoming(), projectId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(projectId)
+        && existing().ownerId == request.auth.uid
+        && isValidCloudProject(incoming(), projectId)
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'fps', 'width', 'height', 'aspectRatio', 'clipCount', 'durationSec', 'timeline', 'updatedAt']);
+      allow delete: if isVerified()
+        && isValidId(projectId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}

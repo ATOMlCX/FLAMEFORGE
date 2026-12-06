@@ -1,0 +1,6 @@
+{
+  "name": "FrameForge Studio",
+  "description": "Professional AI-powered nonlinear video editor with multitrack timeline, motion graphics, colour grading, Gemini AI assistant, and FFmpeg rendering.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
