@@ -1,49 +1,59 @@
 # Security Policy — FrameForge Studio
 
-FrameForge Studio is designed with defence-in-depth practices to protect user media, project files, and optional self-hosted AI credentials. No internet-connected system can be guaranteed unhackable; security is an ongoing engineering process of minimizing attack surface, validating all inputs, enforcing quotas, and auditing dependencies.
+FrameForge Studio is built with defence-in-depth practices to protect user media, project timelines, and optional backend credentials. No internet-connected system can be guaranteed unhackable; security is an ongoing process of strict verification, least-privilege access control, bounded resources, and honest risk disclosure.
 
 ---
 
-## 1. Secret Management & Key Isolation
+## 1. Authentication & Ownership Enforcement (`src/server/firebaseAuth.ts`, `server.ts`)
 
-- **Server-Only Secrets**: `GEMINI_API_KEY`, `AI_BACKEND_ACCESS_TOKEN`, `CLOUDFLARE_WORKER_SHARED_TOKEN`, and `CLOUDFLARE_R2_SECRET_ACCESS_KEY` are read **exclusively** by the Node.js backend (`server.ts`, `src/server/*`) from runtime environment variables.
-- **Zero Secrets in Client Bundles**: Web bundles (`dist/`), PWA service worker caches, and Tauri desktop installers never embed private API keys.
-- **Public Firebase Web Config Notice**: `firebase-applet-config.json` contains Firebase's public web project configuration identifier (intended by Google Firebase to live in client apps). Data access is enforced server-side by `firestore.rules` (requiring authenticated Firebase UID ownership checks on `/users/{userId}` and `/projects/{projectId}`), not by hiding the Firebase web config.
-- **Automated Secret Scanning**: Run `npm run security:scan` (also enforced in `.github/workflows/ci.yml` and `.github/workflows/desktop-release.yml`) to scan both source files and built `dist/` bundles for accidental key leaks or forbidden `VITE_*` secret variables.
-
----
-
-## 2. Backend Abuse & Quota Controls (`src/server/securityMiddleware.ts`)
-
-| Control | Implementation |
-| --- | --- |
-| **Sliding-Window Rate Limiting** | Bounded-memory per-client rate limiters on `/api/*` (180/min), `/api/uploads/*` (120/min), `/api/media/generate-sample` (8/min), `/api/render` (12/15m), `/api/ai/edit` (10/min), and `/api/ai/transcribe` (6/min). |
-| **Daily AI Cost/Abuse Guard** | Configurable UTC daily ceilings per client (`AI_DAILY_USER_LIMIT`, default 40) and globally (`AI_DAILY_GLOBAL_LIMIT`, default 250) on Gemini endpoints. |
-| **Optional Shared Backend Access Token** | Setting `AI_BACKEND_ACCESS_TOKEN` requires `Authorization: Bearer <token>` (verified with constant-time comparison) on AI endpoints for private self-hosted deployments. |
-| **Strict CORS Allowlist** | Cross-origin requests to `/api/*` are blocked (`403`) unless the `Origin` matches the host origin, `APP_URL`, `ALLOWED_ORIGINS`, local dev ports, or Tauri desktop origins (`tauri://localhost`, `https://tauri.localhost`). Wildcard `*` CORS is never used. |
-| **Strict Input Validation** | AI payloads enforce bounded instruction lengths, history sizes, frame snapshot sizes, and timeline clip/track caps; upload filenames and path parameters are sanitized against traversal. |
-| **Error Redaction & Security Headers** | Public API errors strip stack traces, file paths, and key patterns before returning JSON. Responses set `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy`, with `X-Powered-By` disabled. |
+- **Cryptographic Firebase ID-Token Verification**: When a client supplies `Authorization: Bearer <token>`, the backend verifies the RS256 JWT signature against Google's official X.509 signing certificates (`securetoken@system.gserviceaccount.com`), checking `alg === 'RS256'`, `aud`, `iss`, `sub`, `exp`, `iat`, and `auth_time`. Invalid or expired tokens always fail closed with `401 Unauthorized`.
+- **Mandatory Auth Toggle**: Setting `REQUIRE_FIREBASE_AUTH="true"` requires a verified Firebase ID token (or configured `AI_BACKEND_ACCESS_TOKEN`) on all protected `/api/*` endpoints while keeping `/api/health` and `/api/cloud/quota` readable for status diagnostics.
+- **Per-Owner Resource Isolation**: Every uploaded media file, resumable upload session, preview proxy, and render job is bound to the caller's verified Firebase `uid` (or hashed per-browser `X-FrameForge-Session` token when running in local/preview mode). Cross-owner access to `/api/uploads/*`, `/api/media/*`, `/api/render/*`, `/api/ai/transcribe` (via `serverMediaId`), and `/api/cloud/storage/cleanup` is rejected with `403 Forbidden`.
+- **Firestore Security Rules**: `firestore.rules` enforces strict authenticated UID ownership on `/users/{userId}` and `/projects/{projectId}` with field-level schema validation and is verified by `npm run lint:rules` and `firestore.rules.test.ts`.
 
 ---
 
-## 3. Desktop Security (Tauri v2)
+## 2. Upload Security & Resource Limits (`src/server/mediaValidation.ts`, `src/server/renderEngine.ts`)
 
-- `src-tauri/tauri.conf.json` enforces a Content Security Policy (CSP) and disables `withGlobalTauri`.
-- `src-tauri/capabilities/default.json` grants only `core:default` least-privilege permissions.
-- Desktop releases connect to an optional self-hosted backend only when `VITE_API_BASE_URL` is configured at build time (`https://` or `http://` only; unsafe URL schemes are rejected by `resolveApiUrl`).
+- **Magic-Byte Signature Verification**: Both single-request (`/api/media/upload`) and resumable chunked uploads (`/api/uploads/*`) inspect binary file headers (MP4/MOV `ftyp`, WebM/MKV EBML, PNG, JPEG, RIFF WAV/WEBP, OGG, MP3, AAC) and verify extension-to-signature consistency before invoking `ffprobe`. Disguised HTML, SVG, XML, scripts, PDFs, ZIP archives, and ELF/PE executables are rejected and unlinked immediately.
+- **Metadata Bounds Checking**: Probed media is validated for required audio/video streams and bounded to `<= 8192×8192` pixels and `<= 60` minutes.
+- **Concurrency, Size & Timeout Ceilings**:
+  - Route-tiered JSON limits: `2 MB` default, `6 MB` for timeline/AI edit, `16 MB` for base64 audio transcription.
+  - Upload limits: `250 MB` max file size, `2 MB` max chunk size, max `4` concurrent resumable upload sessions per owner (`24` global).
+  - Processing limits: max `2` concurrent server proxy transcodes, `5`-minute hard timeout on FFmpeg renders, `90`-second proxy timeout, `20`-second `ffprobe` timeout.
+  - Automatic TTL expiration: abandoned upload sessions expire after 30 minutes and temporary workspace files expire automatically after `TEMP_FILE_TTL_HOURS` (default `6` hours).
 
 ---
 
-## 4. Dependency Audit Transparency
+## 3. Secret Management, CORS & Anti-Spoofing (`src/server/securityMiddleware.ts`)
 
-Periodic audits (`npm audit` / `bun audit`) are tracked honestly:
-- Transitive advisories in optional Firebase SDK sub-dependencies (`@grpc/grpc-js` via `firebase`) and build-time dev/tooling packages (`glob`/`minimatch` via `vite-plugin-pwa`/`eslint`) do not execute inside the browser video editing engine or public Express request pipeline, and should be upgraded as upstream releases land.
+- **Server-Only Secrets**: `GEMINI_API_KEY`, `AI_BACKEND_ACCESS_TOKEN`, `CLOUDFLARE_WORKER_SHARED_TOKEN`, and `CLOUDFLARE_R2_SECRET_ACCESS_KEY` are read strictly on the Node.js server and never bundled into `dist/` or Tauri desktop builds.
+- **Automated Secret Scanning**: `npm run security:scan` inspects source files and compiled `dist/` bundles for leaked keys or forbidden `VITE_*` secret names.
+- **Anti-Spoofing Rate Limiting**: Client rate-limit keys use verified Firebase UIDs when signed in, or Express `req.ip` governed by `TRUST_PROXY` — never raw unvalidated `X-Forwarded-For` headers.
+- **Strict CORS Allowlist**: Cross-origin API calls from unlisted origins receive `403 Forbidden`; wildcard `*` CORS is never used.
+- **Security Headers & Error Redaction**: Responses disable `X-Powered-By`, set `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy`, and redact stack traces/paths/keys from public error messages.
+
+---
+
+## 3B. CloudBoost BYOC Security & Privacy (`src/cloudboost/`, `src/server/cloudBoostSecurity.ts`)
+
+- **Volatile Memory-Only Credentials**: Provider Bearer/access tokens entered in CloudBoost are held strictly in browser JavaScript memory (`CloudBoostCredentialManager`), automatically wiped on tab close or disconnect, and **never** written to Firestore, `localStorage`, `sessionStorage`, IndexedDB, server logs, or `.frameforge.json` backups.
+- **Outbound Endpoint Validation & DNS IP Guard**: `/api/cloudboost/verify-external` enforces HTTPS-only public hostnames, rejects embedded `user:pass@` URLs and cloud metadata hosts, resolves DNS records and blocks loopback/RFC1918/link-local/IPv6-ULA targets, disables automatic redirects (`redirect: 'error'`), and caps probe response size and timeouts.
+- **Explicit Media Upload Permission**: Original media remains on-device by default; remote uploads require explicit user consent for the connected provider and are logged in the user-visible `Settings → Privacy & CloudBoost` dashboard with 1-click temporary-file deletion and disconnect.
+
+---
+
+## 4. Residual Security Risks (Honest Disclosure)
+
+1. **Anonymous Local/Preview Mode (`REQUIRE_FIREBASE_AUTH=false`)**: When Firebase auth is not mandated, anonymous callers are isolated by a browser `sessionStorage` token (`X-FrameForge-Session`). Anyone running a public multi-tenant deployment **must** set `REQUIRE_FIREBASE_AUTH="true"` and configure `ALLOWED_ORIGINS` + `TRUST_PROXY` for their reverse proxy.
+2. **In-Memory Rate Limiters & Daily AI Quotas**: Rate-limit and daily AI quota counters live in process memory and reset on server restarts (and are per-instance if horizontally scaled).
+3. **FFmpeg Native Media Decoding Surface**: Processing untrusted video files with native `ffmpeg`/`ffprobe` carries inherent parser risk; keep the host OS FFmpeg package updated and run production backends inside a least-privilege container.
+4. **Upstream Dependency Advisories**: Transitive advisories in dev/build tooling or optional SDK sub-dependencies should be reviewed regularly via `bun audit` / `npm audit` and upgraded as upstream fixes ship.
 
 ---
 
 ## 5. Reporting a Vulnerability
 
-If you discover a security issue in FrameForge Studio:
-1. Do **not** open a public issue with exploit details or leaked credentials.
-2. Report privately to the project maintainer via GitHub Security Advisories (once enabled on the repository) or directly to the repository owner.
+1. Do **not** open a public GitHub issue containing exploit details or credentials.
+2. Report privately to the maintainer via GitHub Security Advisories or direct owner contact.
 3. Include reproduction steps, affected endpoint/component, and expected vs actual behavior.

@@ -109,6 +109,25 @@ async function verifyLocalVideoBlob(blob: Blob): Promise<{
   if (blob.size < 1024) {
     throw new Error('Local export verification failed: encoded video file is unexpectedly empty.');
   }
+
+  // Verify genuine WebM (EBML) or MP4 (ftyp) container magic bytes before decoding metadata
+  const headerBytes = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+  const isWebm =
+    headerBytes.length >= 4 &&
+    headerBytes[0] === 0x1a &&
+    headerBytes[1] === 0x45 &&
+    headerBytes[2] === 0xdf &&
+    headerBytes[3] === 0xa3;
+  const isMp4 =
+    headerBytes.length >= 8 &&
+    headerBytes[4] === 0x66 && // f
+    headerBytes[5] === 0x74 && // t
+    headerBytes[6] === 0x79 && // y
+    headerBytes[7] === 0x70;   // p
+  if (!isWebm && !isMp4) {
+    throw new Error('Local export verification failed: output container signature is invalid or corrupted.');
+  }
+
   const url = URL.createObjectURL(blob);
   try {
     return await new Promise<{ width: number; height: number; duration: number }>((resolve, reject) => {
@@ -143,7 +162,7 @@ async function verifyLocalVideoBlob(blob: Blob): Promise<{
         if (done) return;
         done = true;
         cleanup();
-        // Fallback when container lacks duration header (e.g. live WebM MediaRecorder chunks)
+        // Container magic bytes already verified above; live WebM chunks may omit duration metadata
         resolve({ width: 0, height: 0, duration: 0 });
       }, 2500);
       vid.src = url;
@@ -209,6 +228,22 @@ export async function renderProjectLocally(options: LocalRenderOptions): Promise
   const neededMediaIds = Array.from(
     new Set(project.clips.map((c) => c.mediaId).filter((id): id is string => Boolean(id)))
   );
+
+  // Pre-flight missing-media verification so exports fail cleanly with actionable guidance
+  const missingClipNames: string[] = [];
+  for (const mediaId of neededMediaIds) {
+    const asset = mediaAssets.find((m) => m.id === mediaId);
+    const hasSrc = Boolean(mediaBlobs[mediaId] || asset?.objectUrl || asset?.serverUrl);
+    if (!asset || !hasSrc) {
+      const clip = project.clips.find((c) => c.mediaId === mediaId);
+      missingClipNames.push(asset?.name || clip?.name || mediaId);
+    }
+  }
+  if (missingClipNames.length > 0) {
+    throw new Error(
+      `Cannot export: missing source media for ${missingClipNames.slice(0, 3).join(', ')}. Relink missing files in the Media bin first.`
+    );
+  }
 
   await Promise.all(
     neededMediaIds.map(async (mediaId) => {

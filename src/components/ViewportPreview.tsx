@@ -15,6 +15,7 @@ import { renderFrameToCanvas } from '../engine/compositor';
 import { computeProjectDuration, computeSpeedRampMultiplier, secondsToTimecode } from '../engine/timebase';
 import { evaluateClipAtLocalTime } from '../engine/keyframes';
 import { buildPreviewFrameCacheKey, PreviewFrameCache } from '../engine/frameCache';
+import { computePreviewFrameIntervalMs } from '../engine/mediaCodecSupport';
 import {
   getPreviewDimensionsForResolution,
   normalizePreviewQuality,
@@ -31,6 +32,8 @@ export const ViewportPreview: React.FC = React.memo(() => {
   const compareSplitX = useEditorStore((s) => s.compareSplitX);
   const showTransformHandles = useEditorStore((s) => s.showTransformHandles);
   const activeProcessingMode = useEditorStore((s) => s.hybridResolution?.activeMode ?? 'local');
+  const deviceTier = useEditorStore((s) => s.deviceCapabilities?.deviceTier ?? 'MEDIUM');
+  const isMobileDevice = useEditorStore((s) => s.deviceCapabilities?.deviceClass === 'mobile');
   const activeResolution = useEditorStore((s) => s.adaptivePreview.activeResolution);
 
   const setPlayheadTime = useEditorStore((s) => s.setPlayheadTime);
@@ -178,9 +181,10 @@ export const ViewportPreview: React.FC = React.memo(() => {
 
       const existing = videoImgMap.get(asset.id);
       if (asset.type === 'video' && preferredVideoSrc) {
+        const shouldConserveMemory = activeProcessingMode === 'cloud' || deviceTier === 'LOW' || isMobileDevice;
         if (!existing) {
           const vid = document.createElement('video');
-          vid.preload = activeProcessingMode === 'cloud' ? 'metadata' : 'auto';
+          vid.preload = shouldConserveMemory ? 'metadata' : 'auto';
           vid.playsInline = true;
           vid.crossOrigin = 'anonymous';
           vid.src = preferredVideoSrc;
@@ -189,6 +193,7 @@ export const ViewportPreview: React.FC = React.memo(() => {
           videoImgMap.set(asset.id, vid);
         } else if (existing instanceof HTMLVideoElement && existing.dataset.srcKey !== preferredVideoSrc) {
           const prevTime = existing.currentTime;
+          existing.preload = shouldConserveMemory ? 'metadata' : 'auto';
           existing.src = preferredVideoSrc;
           existing.dataset.srcKey = preferredVideoSrc;
           existing.load();
@@ -207,16 +212,17 @@ export const ViewportPreview: React.FC = React.memo(() => {
         videoImgMap.set(asset.id, img);
       } else if (asset.type === 'audio' && preferredGenericSrc && !audioMap.has(asset.id)) {
         const aud = new Audio();
-        aud.preload = 'auto';
+        aud.preload = deviceTier === 'LOW' || isMobileDevice ? 'metadata' : 'auto';
         aud.src = preferredGenericSrc;
         audioMap.set(asset.id, aud);
       }
     }
-  }, [mediaAssets, activeProcessingMode]);
+  }, [mediaAssets, activeProcessingMode, deviceTier, isMobileDevice]);
 
   // Keep latest render dependencies in a ref so RAF & playhead subscriptions run with 0 React re-renders
   const renderDepsRef = useRef({
     project,
+    totalDuration,
     trackMap,
     anySolo,
     assetMap,
@@ -226,10 +232,13 @@ export const ViewportPreview: React.FC = React.memo(() => {
     showTransformHandles,
     mediaVersion,
     activeResolution,
+    deviceTier,
+    isMobileDevice,
     recordPlaybackSample,
   });
   renderDepsRef.current = {
     project,
+    totalDuration,
     trackMap,
     anySolo,
     assetMap,
@@ -239,6 +248,8 @@ export const ViewportPreview: React.FC = React.memo(() => {
     showTransformHandles,
     mediaVersion,
     activeResolution,
+    deviceTier,
+    isMobileDevice,
     recordPlaybackSample,
   };
 
@@ -348,15 +359,15 @@ export const ViewportPreview: React.FC = React.memo(() => {
             if (Math.abs(el.playbackRate - clampedRate) > 0.01) {
               el.playbackRate = clampedRate;
             }
-            if (Math.abs(el.currentTime - mediaTime) > 0.24) {
+            if (!el.seeking && Math.abs(el.currentTime - mediaTime) > 0.28) {
               el.currentTime = mediaTime;
             }
-            if (el.paused) {
+            if (el.paused && el.readyState >= 2) {
               void el.play().catch(() => {});
             }
           } else {
             if (!el.paused) el.pause();
-            if (Math.abs(el.currentTime - mediaTime) > 0.04) {
+            if (!el.seeking && Math.abs(el.currentTime - mediaTime) > 0.05) {
               el.currentTime = mediaTime;
             }
           }
@@ -512,9 +523,10 @@ export const ViewportPreview: React.FC = React.memo(() => {
     renderAtTime,
   ]);
 
-  // Direct subscription to playheadTime changes while paused (scrubbing, stepping, jumping) -> 0 React re-renders
+  // Direct RAF-coalesced subscription to playheadTime changes while paused (prevents mobile scrub stutter)
   useEffect(() => {
     let lastSeen = useEditorStore.getState().playheadTime;
+    let scrubRafId = 0;
     const unsub = useEditorStore.subscribe((state) => {
       if (state.isPlaying) {
         lastSeen = state.playheadTime;
@@ -522,13 +534,24 @@ export const ViewportPreview: React.FC = React.memo(() => {
       }
       if (state.playheadTime !== lastSeen) {
         lastSeen = state.playheadTime;
-        renderAtTime(state.playheadTime, false);
+        if (!scrubRafId) {
+          scrubRafId = requestAnimationFrame(() => {
+            scrubRafId = 0;
+            const latest = useEditorStore.getState();
+            if (!latest.isPlaying) {
+              renderAtTime(latest.playheadTime, false);
+            }
+          });
+        }
       }
     });
-    return unsub;
+    return () => {
+      if (scrubRafId) cancelAnimationFrame(scrubRafId);
+      unsub();
+    };
   }, [renderAtTime]);
 
-  // Direct zero-React-rerender RAF playback loop
+  // Direct zero-React-rerender RAF playback loop with adaptive frame pacing for mobile & LOW-tier devices
   useEffect(() => {
     if (!isPlaying) {
       telemetryRef.current.windowStartMs = 0;
@@ -552,6 +575,7 @@ export const ViewportPreview: React.FC = React.memo(() => {
 
     let rafId = 0;
     let lastTs = performance.now();
+    let lastDrawTs = 0;
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, (now - lastTs) / 1000);
@@ -559,10 +583,8 @@ export const ViewportPreview: React.FC = React.memo(() => {
       const state = useEditorStore.getState();
       if (!state.isPlaying) return;
 
-      const dur = computeProjectDuration(
-        state.project.clips,
-        state.project.captions.map((c) => c.endTime)
-      );
+      const deps = renderDepsRef.current;
+      const dur = deps.totalDuration;
       const nextTime = state.playheadTime + dt;
       if (dur > 0 && nextTime >= dur) {
         setPlayheadTime(dur);
@@ -571,7 +593,18 @@ export const ViewportPreview: React.FC = React.memo(() => {
         return;
       }
       setPlayheadTime(nextTime);
-      renderAtTime(nextTime, true);
+
+      // Pace canvas compositing to target project/device FPS so 60–120Hz screens do not double-draw
+      const minFrameIntervalMs = computePreviewFrameIntervalMs(
+        deps.project.fps,
+        deps.deviceTier,
+        deps.isMobileDevice
+      );
+      if (lastDrawTs === 0 || now - lastDrawTs >= minFrameIntervalMs) {
+        lastDrawTs = now;
+        renderAtTime(nextTime, true);
+      }
+
       rafId = requestAnimationFrame(tick);
     };
 

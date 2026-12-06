@@ -193,17 +193,32 @@ export function sanitizePublicError(err: unknown, fallback: string): string {
 }
 
 /**
- * Extracts a stable client key from Express request headers (supports reverse proxy headers).
+ * Parses Express trust proxy configuration safely from TRUST_PROXY env var.
+ * Defaults to 1 hop (typical Cloud Run / Nginx reverse proxy) without trusting arbitrary proxy chains.
+ */
+export function parseTrustProxyConfig(raw: string | undefined): number | boolean {
+  const trimmed = raw?.trim().toLowerCase();
+  if (!trimmed) return 1;
+  if (trimmed === 'false' || trimmed === '0') return false;
+  if (trimmed === 'true') return 1;
+  const hops = Number(trimmed);
+  if (Number.isInteger(hops) && hops >= 0 && hops <= 5) {
+    return hops;
+  }
+  return 1;
+}
+
+/**
+ * Extracts a stable client key from Express request state.
+ * Prefers verified Firebase UID when authenticated, otherwise uses Express's `req.ip`
+ * (which safely respects `trust proxy` and prevents raw X-Forwarded-For spoofing).
  */
 export function getClientIdentifier(req: Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  const firstForwarded =
-    typeof forwarded === 'string'
-      ? forwarded.split(',')[0]?.trim()
-      : Array.isArray(forwarded)
-        ? forwarded[0]?.trim()
-        : '';
-  const ip = firstForwarded || req.ip || req.socket?.remoteAddress || 'unknown';
+  const principal = (req as Request & { principal?: { uid?: string; ownerId?: string } }).principal;
+  if (principal?.uid) {
+    return `uid:${principal.uid}`.slice(0, 80);
+  }
+  const ip = req.ip || req.socket?.remoteAddress || 'unknown';
   return ip.slice(0, 64);
 }
 
@@ -359,7 +374,7 @@ export function createSecurityHeadersAndCorsMiddleware(allowedOrigins: Set<strin
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, X-FrameForge-Session');
       } else if (req.path.startsWith('/api/')) {
         res.status(403).json({ error: 'Origin not allowed by FrameForge CORS policy.' });
         return;

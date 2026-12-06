@@ -79,6 +79,69 @@ export function resolveApiUrl(path: string, customBaseUrl?: string): string {
   }
 }
 
+const SESSION_STORAGE_KEY = 'frameforge_session_token_v1';
+let inMemorySessionToken: string | null = null;
+
+/**
+ * Returns a random per-browser-session token used to isolate anonymous workspace
+ * uploads/jobs when a user has not signed in to Firebase.
+ */
+export function getClientSessionToken(): string {
+  if (inMemorySessionToken) return inMemorySessionToken;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const existing = window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+      if (existing && /^[a-zA-Z0-9_-]{16,128}$/.test(existing)) {
+        inMemorySessionToken = existing;
+        return existing;
+      }
+    }
+  } catch {
+    // ignore storage restriction
+  }
+
+  let generated = '';
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(24);
+    crypto.getRandomValues(bytes);
+    generated = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  } else {
+    generated = `ff_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`;
+  }
+  inMemorySessionToken = generated;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(SESSION_STORAGE_KEY, generated);
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  return generated;
+}
+
+/**
+ * Builds standard backend API headers including session isolation and optional
+ * Firebase ID Bearer token when the user is signed in.
+ */
+export async function buildApiAuthHeaders(
+  extraHeaders?: Record<string, string>,
+  tokenProvider?: () => Promise<string | null>
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'X-FrameForge-Session': getClientSessionToken(),
+    ...(extraHeaders ?? {}),
+  };
+
+  if (tokenProvider) {
+    const token = await tokenProvider().catch(() => null);
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+
+  return headers;
+}
+
 export function getPlatformLayoutSnapshot(): PlatformLayoutInfo {
   if (typeof window === 'undefined') {
     return {

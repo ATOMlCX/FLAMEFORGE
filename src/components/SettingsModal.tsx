@@ -22,10 +22,12 @@ import { usePWAInstall } from '../hooks/usePWA';
 import { classifyDeviceTier } from '../engine/hybridDecision';
 import { normalizePreviewQuality, type AspectRatioKey } from '../types/project';
 import type { AdaptivePreviewSetting, ProcessingPreference } from '../types/hybrid';
+import { PrivacyCloudBoostPanel } from './PrivacyCloudBoostPanel';
 
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
+  initialTab?: 'processing' | 'privacy_cloudboost';
 }
 
 const PROCESSING_OPTIONS: Array<{
@@ -66,7 +68,11 @@ const PREVIEW_QUALITY_OPTIONS: Array<{
   { id: '720p', label: '720p', hint: 'Sharp HD' },
 ];
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) => {
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  open,
+  onClose,
+  initialTab = 'processing',
+}) => {
   const project = useEditorStore((s) => s.project);
   const setProjectSettings = useEditorStore((s) => s.setProjectSettings);
   const processingPreference = useEditorStore((s) => s.processingPreference);
@@ -87,15 +93,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
   const backgroundTasks = useEditorStore((s) => s.backgroundTasks);
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const [activeTab, setActiveTab] = useState<'processing' | 'privacy_cloudboost'>(initialTab);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [isClearingStorage, setIsClearingStorage] = useState(false);
   const [isClearingProxies, setIsClearingProxies] = useState(false);
 
   useEffect(() => {
     if (open) {
+      setActiveTab(initialTab);
       void fetchCloudQuota();
     }
-  }, [open, fetchCloudQuota]);
+  }, [open, initialTab, fetchCloudQuota]);
 
   if (!open) return null;
 
@@ -143,7 +151,42 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
           </button>
         </div>
 
+        <div className="border-b border-[#1E2430] bg-[#0D1016] px-4 py-2 sm:px-5">
+          <div className="flex items-center gap-1 rounded-md border border-[#222834] bg-[#131822] p-1" role="tablist" aria-label="Settings sections">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'processing'}
+              onClick={() => setActiveTab('processing')}
+              className={`min-h-[36px] flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                activeTab === 'processing'
+                  ? 'bg-[#222938] text-white'
+                  : 'text-[#94A3B8] hover:text-white'
+              }`}
+            >
+              Processing &amp; Project
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'privacy_cloudboost'}
+              onClick={() => setActiveTab('privacy_cloudboost')}
+              className={`min-h-[36px] flex-1 rounded px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                activeTab === 'privacy_cloudboost'
+                  ? 'bg-[#222938] text-white'
+                  : 'text-[#94A3B8] hover:text-white'
+              }`}
+            >
+              Privacy &amp; CloudBoost
+            </button>
+          </div>
+        </div>
+
         <div className="flex-1 space-y-4 overflow-y-auto p-3.5 text-xs sm:p-5">
+          {activeTab === 'privacy_cloudboost' ? (
+            <PrivacyCloudBoostPanel onCloseSettings={onClose} />
+          ) : (
+            <>
           {/* Live Status Summary Grid */}
           <section
             aria-label="Live hybrid processing status"
@@ -733,6 +776,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ open, onClose }) =
               <span className="text-right font-mono text-[#E2E8F0]">Delete / Backspace</span>
             </div>
           </div>
+            </>
+          )}
         </div>
 
         <div className="flex justify-end border-t border-[#222834] px-4 py-3 sm:px-5">

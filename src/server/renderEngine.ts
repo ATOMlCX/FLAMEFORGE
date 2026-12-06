@@ -10,6 +10,10 @@ import {
   type RenderJobStatus,
   type TimelineClip,
 } from '../types/project';
+import {
+  validateProbedMediaMetadata,
+  validateUploadedFileSignature,
+} from './mediaValidation';
 
 const execFileAsync = promisify(execFile);
 
@@ -18,6 +22,7 @@ export const MEDIA_DIR = path.resolve(WORKSPACE_ROOT, 'media');
 export const RENDER_DIR = path.resolve(WORKSPACE_ROOT, 'renders');
 export const UPLOADS_DIR = path.resolve(WORKSPACE_ROOT, 'uploads');
 export const PROXIES_DIR = path.resolve(WORKSPACE_ROOT, 'proxies');
+export const SERVER_STATE_FILE = path.resolve(WORKSPACE_ROOT, 'server_state.json');
 
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
 fs.mkdirSync(RENDER_DIR, { recursive: true });
@@ -26,6 +31,7 @@ fs.mkdirSync(PROXIES_DIR, { recursive: true });
 
 export interface ServerMediaRecord {
   id: string;
+  ownerId: string;
   filePath: string;
   originalName: string;
   mimeType: string;
@@ -37,6 +43,7 @@ export interface ServerMediaRecord {
   hasAudio: boolean;
   hasVideo: boolean;
   proxyPath?: string;
+  createdAt: number;
 }
 
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
@@ -77,15 +84,19 @@ export async function probeMediaFile(filePath: string): Promise<{
   hasVideo: boolean;
   hasAudio: boolean;
 }> {
-  const { stdout } = await execFileAsync('ffprobe', [
-    '-v',
-    'error',
-    '-print_format',
-    'json',
-    '-show_format',
-    '-show_streams',
-    filePath,
-  ]);
+  const { stdout } = await execFileAsync(
+    'ffprobe',
+    [
+      '-v',
+      'error',
+      '-print_format',
+      'json',
+      '-show_format',
+      '-show_streams',
+      filePath,
+    ],
+    { timeout: 20_000, maxBuffer: 4 * 1024 * 1024 }
+  );
   const parsed = JSON.parse(stdout) as {
     format?: { duration?: string };
     streams?: Array<{
@@ -132,7 +143,8 @@ export async function probeMediaFile(filePath: string): Promise<{
 
 export async function generateSampleVideoOnServer(
   mediaId: string,
-  variant: 'cinematic' | 'neon_action' | 'studio_beat' = 'cinematic'
+  variant: 'cinematic' | 'neon_action' | 'studio_beat' = 'cinematic',
+  ownerId = 'system'
 ): Promise<ServerMediaRecord> {
   if (!isValidSafeId(mediaId)) throw new Error('Invalid sample media ID.');
   const fileName = `${mediaId}.mp4`;
@@ -157,40 +169,45 @@ export async function generateSampleVideoOnServer(
       ? 'eq=contrast=1.12:saturation=1.2,vignette=PI/5'
       : 'format=yuv420p';
 
-  await execFileAsync('ffmpeg', [
-    '-y',
-    '-f',
-    'lavfi',
-    '-t',
-    String(duration),
-    '-i',
-    videoSource,
-    '-f',
-    'lavfi',
-    '-t',
-    String(duration),
-    '-i',
-    audioExpr,
-    '-vf',
-    `${vf},format=yuv420p`,
-    '-c:v',
-    'libx264',
-    '-preset',
-    'veryfast',
-    '-crf',
-    '22',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '192k',
-    '-shortest',
-    outPath,
-  ]);
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-f',
+      'lavfi',
+      '-t',
+      String(duration),
+      '-i',
+      videoSource,
+      '-f',
+      'lavfi',
+      '-t',
+      String(duration),
+      '-i',
+      audioExpr,
+      '-vf',
+      `${vf},format=yuv420p`,
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '22',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '192k',
+      '-shortest',
+      outPath,
+    ],
+    { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }
+  );
 
   const stat = fs.statSync(outPath);
   const meta = await probeMediaFile(outPath);
   return {
     id: mediaId,
+    ownerId,
     filePath: outPath,
     originalName:
       variant === 'neon_action'
@@ -206,30 +223,141 @@ export async function generateSampleVideoOnServer(
     fps: meta.fps || 30,
     hasAudio: meta.hasAudio,
     hasVideo: meta.hasVideo,
+    createdAt: Date.now(),
   };
 }
 
 interface ActiveRenderJob {
+  ownerId: string;
+  createdAt: number;
   status: RenderJobStatus;
   outputPath?: string;
   process?: ChildProcess;
   tempFiles: string[];
 }
 
+interface PersistedServerState {
+  version: 1;
+  savedAt: number;
+  media: ServerMediaRecord[];
+  jobs: Array<{
+    ownerId: string;
+    createdAt: number;
+    status: RenderJobStatus;
+    outputPath?: string;
+  }>;
+}
+
+const RENDER_TIMEOUT_MS = 5 * 60 * 1000;
+
 export class RenderQueueManager {
   private jobs = new Map<string, ActiveRenderJob>();
   private mediaRegistry = new Map<string, ServerMediaRecord>();
+  private stateFilePath: string;
+
+  constructor(stateFilePath = SERVER_STATE_FILE) {
+    this.stateFilePath = stateFilePath;
+    this.loadState();
+  }
+
+  private loadState(): void {
+    try {
+      if (!fs.existsSync(this.stateFilePath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.stateFilePath, 'utf8')) as Partial<PersistedServerState>;
+      if (Array.isArray(raw.media)) {
+        for (const rec of raw.media) {
+          if (
+            rec &&
+            typeof rec.id === 'string' &&
+            typeof rec.filePath === 'string' &&
+            fs.existsSync(rec.filePath)
+          ) {
+            this.mediaRegistry.set(rec.id, {
+              ...rec,
+              ownerId: typeof rec.ownerId === 'string' && rec.ownerId ? rec.ownerId : 'legacy',
+              createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : Date.now(),
+              proxyPath: rec.proxyPath && fs.existsSync(rec.proxyPath) ? rec.proxyPath : undefined,
+            });
+          }
+        }
+      }
+      if (Array.isArray(raw.jobs)) {
+        for (const item of raw.jobs) {
+          if (!item?.status?.jobId) continue;
+          const statusCopy: RenderJobStatus = { ...item.status };
+          // Any in-flight render job at crash/restart time cannot resume an orphaned child process
+          if (
+            statusCopy.status === 'queued' ||
+            statusCopy.status === 'rendering' ||
+            statusCopy.status === 'verifying'
+          ) {
+            statusCopy.status = 'failed';
+            statusCopy.stage = 'Interrupted by server restart';
+            statusCopy.error = 'Server restarted while render was in progress. Please retry export.';
+          }
+          if (statusCopy.status === 'completed' && (!item.outputPath || !fs.existsSync(item.outputPath))) {
+            continue;
+          }
+          this.jobs.set(statusCopy.jobId, {
+            ownerId: typeof item.ownerId === 'string' && item.ownerId ? item.ownerId : 'legacy',
+            createdAt: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
+            status: statusCopy,
+            outputPath: item.outputPath,
+            tempFiles: [],
+          });
+        }
+      }
+    } catch {
+      // Ignore corrupt persisted state and start clean
+    }
+  }
+
+  persistState(): void {
+    try {
+      const dir = path.dirname(this.stateFilePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const payload: PersistedServerState = {
+        version: 1,
+        savedAt: Date.now(),
+        media: Array.from(this.mediaRegistry.values()),
+        jobs: Array.from(this.jobs.values()).map((j) => ({
+          ownerId: j.ownerId,
+          createdAt: j.createdAt,
+          status: j.status,
+          outputPath: j.outputPath,
+        })),
+      };
+      const tmpPath = `${this.stateFilePath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
+      fs.renameSync(tmpPath, this.stateFilePath);
+    } catch {
+      // Best-effort persistence
+    }
+  }
 
   registerMedia(record: ServerMediaRecord): void {
-    this.mediaRegistry.set(record.id, record);
+    this.mediaRegistry.set(record.id, {
+      ...record,
+      createdAt: record.createdAt || Date.now(),
+    });
+    this.persistState();
   }
 
   getMedia(id: string): ServerMediaRecord | undefined {
     return this.mediaRegistry.get(id);
   }
 
-  hasActiveRenders(): boolean {
+  updateMediaProxy(id: string, proxyPath: string): void {
+    const rec = this.mediaRegistry.get(id);
+    if (rec) {
+      rec.proxyPath = proxyPath;
+      this.persistState();
+    }
+  }
+
+  hasActiveRenders(ownerId?: string): boolean {
     for (const job of this.jobs.values()) {
+      if (ownerId && job.ownerId !== ownerId) continue;
       if (
         job.status.status === 'queued' ||
         job.status.status === 'rendering' ||
@@ -243,10 +371,161 @@ export class RenderQueueManager {
 
   clearMediaRegistry(): void {
     this.mediaRegistry.clear();
+    this.persistState();
+  }
+
+  getOwnerPrivacySummary(ownerId: string): {
+    mediaFiles: Array<{ id: string; originalName: string; size: number; createdAt: number; hasProxy: boolean }>;
+    totalMediaBytes: number;
+    jobCount: number;
+    activeJobCount: number;
+  } {
+    const mediaFiles: Array<{ id: string; originalName: string; size: number; createdAt: number; hasProxy: boolean }> = [];
+    let totalMediaBytes = 0;
+    for (const rec of this.mediaRegistry.values()) {
+      if (rec.ownerId !== ownerId) continue;
+      mediaFiles.push({
+        id: rec.id,
+        originalName: rec.originalName,
+        size: rec.size,
+        createdAt: rec.createdAt,
+        hasProxy: Boolean(rec.proxyPath && fs.existsSync(rec.proxyPath)),
+      });
+      totalMediaBytes += rec.size;
+    }
+
+    let jobCount = 0;
+    let activeJobCount = 0;
+    for (const job of this.jobs.values()) {
+      if (job.ownerId !== ownerId) continue;
+      jobCount++;
+      if (
+        job.status.status === 'queued' ||
+        job.status.status === 'rendering' ||
+        job.status.status === 'verifying'
+      ) {
+        activeJobCount++;
+      }
+    }
+
+    return {
+      mediaFiles,
+      totalMediaBytes,
+      jobCount,
+      activeJobCount,
+    };
+  }
+
+  /**
+   * Removes only media, proxies, and completed render outputs owned by the caller.
+   */
+  cleanupOwnedWorkspace(ownerId: string): { removedItems: number } {
+    let removedItems = 0;
+    for (const [id, rec] of this.mediaRegistry.entries()) {
+      if (rec.ownerId !== ownerId) continue;
+      if (rec.filePath && fs.existsSync(rec.filePath)) {
+        try {
+          fs.unlinkSync(rec.filePath);
+          removedItems++;
+        } catch {
+          // ignore
+        }
+      }
+      if (rec.proxyPath && fs.existsSync(rec.proxyPath)) {
+        try {
+          fs.unlinkSync(rec.proxyPath);
+          removedItems++;
+        } catch {
+          // ignore
+        }
+      }
+      this.mediaRegistry.delete(id);
+    }
+
+    for (const [jobId, job] of this.jobs.entries()) {
+      if (job.ownerId !== ownerId) continue;
+      if (
+        job.status.status === 'queued' ||
+        job.status.status === 'rendering' ||
+        job.status.status === 'verifying'
+      ) {
+        continue;
+      }
+      if (job.outputPath && fs.existsSync(job.outputPath)) {
+        try {
+          fs.unlinkSync(job.outputPath);
+          removedItems++;
+        } catch {
+          // ignore
+        }
+      }
+      this.jobs.delete(jobId);
+    }
+
+    this.persistState();
+    return { removedItems };
+  }
+
+  /**
+   * Expires temporary media, proxies, and old render artifacts beyond ttlMs.
+   */
+  cleanupExpiredArtifacts(ttlMs: number): { removedItems: number } {
+    const cutoff = Date.now() - ttlMs;
+    let removedItems = 0;
+
+    for (const [id, rec] of this.mediaRegistry.entries()) {
+      if (rec.createdAt >= cutoff) continue;
+      if (rec.filePath && fs.existsSync(rec.filePath)) {
+        try {
+          fs.unlinkSync(rec.filePath);
+          removedItems++;
+        } catch {
+          // ignore
+        }
+      }
+      if (rec.proxyPath && fs.existsSync(rec.proxyPath)) {
+        try {
+          fs.unlinkSync(rec.proxyPath);
+          removedItems++;
+        } catch {
+          // ignore
+        }
+      }
+      this.mediaRegistry.delete(id);
+    }
+
+    for (const [jobId, job] of this.jobs.entries()) {
+      if (job.createdAt >= cutoff) continue;
+      if (
+        job.status.status === 'queued' ||
+        job.status.status === 'rendering' ||
+        job.status.status === 'verifying'
+      ) {
+        continue;
+      }
+      if (job.outputPath && fs.existsSync(job.outputPath)) {
+        try {
+          fs.unlinkSync(job.outputPath);
+          removedItems++;
+        } catch {
+          // ignore
+        }
+      }
+      this.jobs.delete(jobId);
+    }
+
+    if (removedItems > 0) {
+      this.persistState();
+    }
+    return { removedItems };
   }
 
   getJob(jobId: string): RenderJobStatus | undefined {
     return this.jobs.get(jobId)?.status;
+  }
+
+  getJobOwner(jobId: string): string | undefined {
+    return this.jobs.get(jobId)?.ownerId;
   }
 
   getJobOutputPath(jobId: string): string | undefined {
@@ -264,6 +543,7 @@ export class RenderQueueManager {
     job.status.status = 'cancelled';
     job.status.stage = 'Cancelled by user';
     this.cleanupTempFiles(job.tempFiles);
+    this.persistState();
     return true;
   }
 
@@ -281,6 +561,7 @@ export class RenderQueueManager {
     project: ProjectData,
     settings: ExportSettings,
     mediaIdMap: Record<string, string>,
+    ownerId: string,
     onJobFinished?: (status: RenderJobStatus) => void
   ): RenderJobStatus {
     const jobId = `rnd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
@@ -292,6 +573,8 @@ export class RenderQueueManager {
     const outputPath = resolveConfinedPath(RENDER_DIR, `${jobId}.${ext}`);
 
     const job: ActiveRenderJob = {
+      ownerId,
+      createdAt: Date.now(),
       status: {
         jobId,
         status: 'queued',
@@ -303,8 +586,10 @@ export class RenderQueueManager {
       tempFiles: [],
     };
     this.jobs.set(jobId, job);
+    this.persistState();
 
     void this.executeRender(job, project, settings, mediaIdMap, outputPath).finally(() => {
+      this.persistState();
       onJobFinished?.(job.status);
     });
     return job.status;
@@ -655,6 +940,14 @@ export class RenderQueueManager {
         const child = spawn('ffmpeg', args, { shell: false });
         job.process = child;
         let stderrTail = '';
+        let timedOut = false;
+
+        const timer = setTimeout(() => {
+          timedOut = true;
+          if (!child.killed) {
+            child.kill('SIGKILL');
+          }
+        }, RENDER_TIMEOUT_MS);
 
         child.stderr.on('data', (chunk: Buffer) => {
           const str = chunk.toString();
@@ -669,10 +962,18 @@ export class RenderQueueManager {
           }
         });
 
-        child.on('error', (err) => reject(err));
+        child.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
         child.on('close', (code) => {
+          clearTimeout(timer);
           if (job.status.status === 'cancelled') {
             resolve();
+            return;
+          }
+          if (timedOut) {
+            reject(new Error('FFmpeg render exceeded the 5-minute safety timeout. Try a shorter duration or local render.'));
             return;
           }
           if (code === 0) {
@@ -727,6 +1028,9 @@ export class RenderQueueManager {
   }
 }
 
+let activeProxyJobs = 0;
+const MAX_CONCURRENT_PROXIES = 2;
+
 export async function generatePreviewProxyOnServer(record: ServerMediaRecord): Promise<{
   proxyPath: string;
   width: number;
@@ -741,30 +1045,42 @@ export async function generatePreviewProxyOnServer(record: ServerMediaRecord): P
   }
   const proxyPath = resolveConfinedPath(PROXIES_DIR, `${record.id}_proxy480.mp4`);
   if (!fs.existsSync(proxyPath)) {
-    await execFileAsync('ffmpeg', [
-      '-y',
-      '-i',
-      record.filePath,
-      '-vf',
-      "scale=-2:'min(480,ih)'",
-      '-c:v',
-      'libx264',
-      '-preset',
-      'veryfast',
-      '-crf',
-      '28',
-      '-pix_fmt',
-      'yuv420p',
-      '-movflags',
-      '+faststart',
-      '-c:a',
-      'aac',
-      '-b:a',
-      '96k',
-      '-ac',
-      '2',
-      proxyPath,
-    ]);
+    if (activeProxyJobs >= MAX_CONCURRENT_PROXIES) {
+      throw new Error('Proxy worker is busy with another video. Please retry in a few seconds or continue with local preview.');
+    }
+    activeProxyJobs++;
+    try {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          record.filePath,
+          '-vf',
+          "scale=-2:'min(480,ih)'",
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '28',
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '96k',
+          '-ac',
+          '2',
+          proxyPath,
+        ],
+        { timeout: 90_000, maxBuffer: 4 * 1024 * 1024 }
+      );
+    } finally {
+      activeProxyJobs = Math.max(0, activeProxyJobs - 1);
+    }
   }
   const stat = fs.statSync(proxyPath);
   const meta = await probeMediaFile(proxyPath);
@@ -779,6 +1095,7 @@ export async function generatePreviewProxyOnServer(record: ServerMediaRecord): P
 
 export interface ResumableUploadSession {
   uploadId: string;
+  ownerId: string;
   fileName: string;
   safeExt: string;
   mimeType: string;
@@ -787,25 +1104,69 @@ export interface ResumableUploadSession {
   receivedChunks: Set<number>;
   sessionDir: string;
   createdAt: number;
+  updatedAt: number;
 }
 
 const MAX_UPLOAD_BYTES = 250 * 1024 * 1024;
 const MAX_UPLOAD_CHUNKS = 260;
+const MAX_TOTAL_UPLOAD_SESSIONS = 24;
+const MAX_UPLOAD_SESSIONS_PER_OWNER = 4;
+const DEFAULT_UPLOAD_SESSION_TTL_MS = 30 * 60 * 1000;
 
 export class ResumableUploadManager {
   private sessions = new Map<string, ResumableUploadSession>();
   private allowedExtensions: Set<string>;
+  private uploadsDir: string;
+  private mediaDir: string;
 
-  constructor(allowedExtensions: Set<string>) {
+  constructor(
+    allowedExtensions: Set<string>,
+    dirs?: { uploadsDir?: string; mediaDir?: string }
+  ) {
     this.allowedExtensions = allowedExtensions;
+    this.uploadsDir = dirs?.uploadsDir ?? UPLOADS_DIR;
+    this.mediaDir = dirs?.mediaDir ?? MEDIA_DIR;
+    fs.mkdirSync(this.uploadsDir, { recursive: true });
+    fs.mkdirSync(this.mediaDir, { recursive: true });
+  }
+
+  cleanupExpiredSessions(ttlMs = DEFAULT_UPLOAD_SESSION_TTL_MS, now = Date.now()): number {
+    const cutoff = now - ttlMs;
+    let cleaned = 0;
+    for (const [uploadId, session] of this.sessions.entries()) {
+      if (session.updatedAt < cutoff) {
+        try {
+          fs.rmSync(session.sessionDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+        this.sessions.delete(uploadId);
+        cleaned++;
+      }
+    }
+    return cleaned;
   }
 
   initSession(params: {
+    ownerId: string;
     fileName: string;
     fileSize: number;
     mimeType: string;
     totalChunks: number;
   }): ResumableUploadSession {
+    this.cleanupExpiredSessions();
+
+    if (this.sessions.size >= MAX_TOTAL_UPLOAD_SESSIONS) {
+      throw new Error('Server has reached maximum concurrent upload sessions. Please retry shortly.');
+    }
+    let ownerCount = 0;
+    for (const s of this.sessions.values()) {
+      if (s.ownerId === params.ownerId) ownerCount++;
+    }
+    if (ownerCount >= MAX_UPLOAD_SESSIONS_PER_OWNER) {
+      throw new Error('Too many concurrent upload sessions for your account. Complete or wait for active uploads.');
+    }
+
     const ext = path.extname(params.fileName || '').toLowerCase();
     if (!this.allowedExtensions.has(ext)) {
       throw new Error(`Unsupported format "${ext || params.mimeType}". Supported: MP4, MOV, WEBM, MP3, WAV, AAC, PNG, JPG, WEBP.`);
@@ -819,11 +1180,13 @@ export class ResumableUploadManager {
     }
 
     const uploadId = `upl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const sessionDir = resolveConfinedPath(UPLOADS_DIR, uploadId);
+    const sessionDir = resolveConfinedPath(this.uploadsDir, uploadId);
     fs.mkdirSync(sessionDir, { recursive: true });
 
+    const now = Date.now();
     const session: ResumableUploadSession = {
       uploadId,
+      ownerId: params.ownerId,
       fileName: path.basename(params.fileName || `media${ext}`),
       safeExt: ext,
       mimeType: params.mimeType || 'application/octet-stream',
@@ -831,7 +1194,8 @@ export class ResumableUploadManager {
       totalChunks,
       receivedChunks: new Set<number>(),
       sessionDir,
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
     };
     this.sessions.set(uploadId, session);
     return session;
@@ -854,6 +1218,7 @@ export class ResumableUploadManager {
     const chunkPath = resolveConfinedPath(session.sessionDir, `part_${chunkIndex}`);
     fs.writeFileSync(chunkPath, data);
     session.receivedChunks.add(chunkIndex);
+    session.updatedAt = Date.now();
     return {
       receivedCount: session.receivedChunks.size,
       totalChunks: session.totalChunks,
@@ -870,19 +1235,31 @@ export class ResumableUploadManager {
     }
 
     const mediaId = `med_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-    const targetPath = resolveConfinedPath(MEDIA_DIR, `${mediaId}${session.safeExt}`);
+    const targetPath = resolveConfinedPath(this.mediaDir, `${mediaId}${session.safeExt}`);
 
     // Assemble chunks sequentially into final confined media file
     const outFd = fs.openSync(targetPath, 'w');
     try {
+      let writtenTotal = 0;
       for (let i = 0; i < session.totalChunks; i++) {
         const chunkPath = resolveConfinedPath(session.sessionDir, `part_${i}`);
         const buf = fs.readFileSync(chunkPath);
+        writtenTotal += buf.length;
+        if (writtenTotal > MAX_UPLOAD_BYTES) {
+          throw new Error('Assembled upload exceeds maximum 250 MB size limit.');
+        }
         fs.writeSync(outFd, buf);
       }
-    } finally {
+    } catch (err) {
       fs.closeSync(outFd);
+      try {
+        if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+      } catch {
+        // ignore
+      }
+      throw err;
     }
+    fs.closeSync(outFd);
 
     // Cleanup chunk workspace immediately
     try {
@@ -892,21 +1269,47 @@ export class ResumableUploadManager {
     }
     this.sessions.delete(uploadId);
 
-    const stat = fs.statSync(targetPath);
-    const meta = await probeMediaFile(targetPath);
-    return {
-      id: mediaId,
-      filePath: targetPath,
-      originalName: session.fileName,
-      mimeType: session.mimeType,
-      size: stat.size,
-      duration: meta.duration,
-      width: meta.width,
-      height: meta.height,
-      fps: meta.fps,
-      hasAudio: meta.hasAudio,
-      hasVideo: meta.hasVideo,
-    };
+    // Verify file magic bytes & probed media metadata before registering
+    const sigCheck = validateUploadedFileSignature(targetPath, session.safeExt);
+    if (!sigCheck.ok) {
+      try {
+        if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+      } catch {
+        // ignore
+      }
+      throw new Error(sigCheck.error);
+    }
+
+    try {
+      const stat = fs.statSync(targetPath);
+      const meta = await probeMediaFile(targetPath);
+      const metaCheck = validateProbedMediaMetadata(meta, sigCheck.category);
+      if (!metaCheck.ok) {
+        throw new Error(metaCheck.error);
+      }
+      return {
+        id: mediaId,
+        ownerId: session.ownerId,
+        filePath: targetPath,
+        originalName: session.fileName,
+        mimeType: sigCheck.canonicalMime,
+        size: stat.size,
+        duration: meta.duration,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+        hasAudio: meta.hasAudio,
+        hasVideo: meta.hasVideo,
+        createdAt: Date.now(),
+      };
+    } catch (err) {
+      try {
+        if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
   }
 }
 

@@ -13,11 +13,13 @@ import {
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { useEditorStore } from '../store/editorStore';
+import { useCloudBoostStore } from '../store/cloudBoostStore';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopBarProps {
   user: User | null;
   onOpenSettings: () => void;
+  onOpenCloudBoost: () => void;
   onOpenExport: () => void;
   onOpenAccount: () => void;
 }
@@ -25,6 +27,7 @@ interface TopBarProps {
 export const TopBar: React.FC<TopBarProps> = React.memo(({
   user,
   onOpenSettings,
+  onOpenCloudBoost,
   onOpenExport,
   onOpenAccount,
 }) => {
@@ -46,8 +49,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   const isCloudQuotaExhausted = useEditorStore((s) => s.cloudQuota?.status === 'exhausted');
   const deviceTier = useEditorStore((s) => s.deviceCapabilities?.deviceTier ?? 'MEDIUM');
   const activePreviewRes = useEditorStore((s) => s.adaptivePreview.activeResolution);
+  const connectedCloudBoost = useCloudBoostStore((s) => s.connectedProvider);
 
   const isQuotaCapped = isQuotaFallbackLocal || isCloudQuotaExhausted;
+  const hasRemoteCloudBoost = Boolean(
+    connectedCloudBoost && connectedCloudBoost.providerId !== 'local_device'
+  );
 
   const [editingTitle, setEditingTitle] = useState(false);
 
@@ -145,26 +152,34 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
       <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
         <button
           type="button"
-          onClick={onOpenSettings}
-          aria-label="Active processing mode"
-          title={`${hybridSummary} · Device Tier: ${deviceTier} · Preview: ${activePreviewRes}`}
+          onClick={onOpenCloudBoost}
+          aria-label="Configure CloudBoost and processing mode"
+          title={
+            hasRemoteCloudBoost
+              ? `CloudBoost active: ${connectedCloudBoost?.providerName} · Preview: ${activePreviewRes}`
+              : `${hybridSummary} · Click to configure optional CloudBoost · Device Tier: ${deviceTier}`
+          }
           className={`flex h-8 items-center gap-1.5 rounded border px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 sm:px-2.5 ${
-            isQuotaCapped
-              ? 'border-amber-500/45 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
-              : activeMode === 'cloud'
-                ? 'border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
-                : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+            hasRemoteCloudBoost
+              ? 'border-sky-500/45 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+              : isQuotaCapped
+                ? 'border-amber-500/45 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                : activeMode === 'cloud'
+                  ? 'border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+                  : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
           }`}
         >
-          {activeMode === 'cloud' ? (
+          {hasRemoteCloudBoost || activeMode === 'cloud' ? (
             <Cloud className="h-3.5 w-3.5" />
           ) : (
             <Cpu className="h-3.5 w-3.5" />
           )}
           <span className="hidden sm:inline">
-            {isQuotaCapped
-              ? `Local · ${deviceTier}`
-              : `${activeMode === 'cloud' ? 'Free Cloud' : 'Local'}${processingPreference === 'auto' ? ` · ${deviceTier}` : ''}`}
+            {hasRemoteCloudBoost
+              ? 'CloudBoost'
+              : isQuotaCapped
+                ? `Local · ${deviceTier}`
+                : `${activeMode === 'cloud' ? 'Free Cloud' : 'Local'}${processingPreference === 'auto' ? ` · ${deviceTier}` : ''}`}
           </span>
         </button>
 

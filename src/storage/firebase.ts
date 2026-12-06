@@ -108,6 +108,16 @@ export async function signOutUser(): Promise<void> {
   await signOut(auth);
 }
 
+export async function getFirebaseIdToken(forceRefresh = false): Promise<string | null> {
+  const user = auth.currentUser;
+  if (!user) return null;
+  try {
+    return await user.getIdToken(forceRefresh);
+  } catch {
+    return null;
+  }
+}
+
 export async function ensureUserProfile(user: User): Promise<void> {
   const profilePath = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);

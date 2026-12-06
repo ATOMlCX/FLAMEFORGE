@@ -13,6 +13,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useEditorStore } from '../store/editorStore';
+import { useCloudBoostStore } from '../store/cloudBoostStore';
+import { cloudBoostCredentialManager } from '../cloudboost/credentialManager';
+import { canUploadToProvider } from '../cloudboost/providerManager';
 import { evaluateProjectWorkload, resolveHybridProcessingMode } from '../engine/hybridDecision';
 import { processingOrchestrator, type RunningJobHandle } from '../engine/processingOrchestrator';
 import type { AspectRatioKey, ExportSettings } from '../types/project';
@@ -36,6 +39,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
   const updateAssetServerSync = useEditorStore((s) => s.updateAssetServerSync);
   const showToast = useEditorStore((s) => s.showToast);
 
+  const connectedProvider = useCloudBoostStore((s) => s.connectedProvider);
+  const uploadConsent = useCloudBoostStore((s) => s.uploadConsent);
+  const grantUploadConsent = useCloudBoostStore((s) => s.grantUploadConsent);
+  const recordUploadedAsset = useCloudBoostStore((s) => s.recordUploadedAsset);
+
   const [settings, setSettings] = useState<ExportSettings>({
     resolution: '720p',
     fps: (project.fps === 24 || project.fps === 25 || project.fps === 30 || project.fps === 50 || project.fps === 60
@@ -54,6 +62,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
 
   const [exportEngineOverride, setExportEngineOverride] = useState<'auto' | ResolvedProcessingMode>('auto');
   const [job, setJob] = useState<OrchestratedJob | null>(null);
+  const [explicitUploadApproved, setExplicitUploadApproved] = useState(false);
+  const [rememberUploadForSession, setRememberUploadForSession] = useState(false);
   const activeHandleRef = useRef<RunningJobHandle | null>(null);
 
   useEffect(() => {
@@ -63,6 +73,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
         aspectRatio: project.aspectRatio,
       }));
       setExportEngineOverride('auto');
+      setExplicitUploadApproved(false);
       void fetchCloudQuota();
     }
   }, [open, project.aspectRatio, fetchCloudQuota]);
@@ -122,10 +133,34 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
     job && (job.status === 'queued' || job.status === 'uploading' || job.status === 'processing' || job.status === 'verifying')
   );
 
+  const activeTarget: ResolvedProcessingMode = exportRoute?.target ?? 'local';
+  const activeRemoteProviderId =
+    connectedProvider && connectedProvider.providerId !== 'local_device'
+      ? connectedProvider.providerId
+      : 'self_hosted_frameforge';
+  const hasSessionConsent = canUploadToProvider(uploadConsent, activeRemoteProviderId);
+  const needsExplicitUploadConsent =
+    activeTarget === 'cloud' && unuploadedMediaCount > 0 && !hasSessionConsent && !explicitUploadApproved;
+
   const launchExport = (overrideTarget?: ResolvedProcessingMode, retryCount = 0) => {
     if (!deviceCapabilities || !hybridResolution) {
       showToast('error', 'Hardware capabilities are still initializing. Please try again in a moment.');
       return;
+    }
+
+    const effectiveTarget = overrideTarget ?? activeTarget;
+    if (
+      effectiveTarget === 'cloud' &&
+      unuploadedMediaCount > 0 &&
+      !hasSessionConsent &&
+      !explicitUploadApproved
+    ) {
+      showToast('info', 'Please approve temporary media upload before starting a remote render.');
+      return;
+    }
+
+    if (effectiveTarget === 'cloud' && rememberUploadForSession) {
+      grantUploadConsent(activeRemoteProviderId, true);
     }
 
     const exportWorkload = evaluateProjectWorkload(project, settings);
@@ -141,6 +176,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
     const targetOverride =
       overrideTarget ?? (exportEngineOverride === 'auto' ? undefined : exportEngineOverride);
 
+    const cloudBoostTarget =
+      connectedProvider &&
+      connectedProvider.providerId !== 'local_device' &&
+      connectedProvider.endpointUrl.startsWith('http')
+        ? {
+            baseUrl: connectedProvider.endpointUrl,
+            bearerToken: cloudBoostCredentialManager.getCredential(connectedProvider.providerId),
+          }
+        : undefined;
+
     const handle = processingOrchestrator.startExport({
       project,
       settings,
@@ -150,11 +195,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
       capabilities: deviceCapabilities,
       quota: cloudQuota,
       explicitTargetOverride: targetOverride,
+      cloudBoostTarget,
       retryCount,
       onJobUpdate: (nextJob) => setJob(nextJob),
       onQuotaUpdate: (nextQuota) => setCloudQuota(nextQuota),
       onAssetServerSynced: (localId, serverMediaId, serverUrl) => {
         updateAssetServerSync(localId, serverMediaId, serverUrl);
+      },
+      onAssetUploadedAudit: (assetName, sizeBytes) => {
+        recordUploadedAsset({
+          assetName,
+          sizeBytes,
+          providerId: activeRemoteProviderId,
+          providerName: connectedProvider?.providerName || 'FrameForge Compute Server',
+          retentionPolicy: connectedProvider?.dataRetentionSummary || 'Temporary workspace TTL auto-delete',
+        });
       },
     });
     activeHandleRef.current = handle;
@@ -180,8 +235,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
       await activeHandleRef.current.cancel();
     }
   };
-
-  const activeTarget: ResolvedProcessingMode = exportRoute?.target ?? 'local';
 
   return (
     <div
@@ -282,12 +335,41 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
             )}
 
             {activeTarget === 'cloud' && unuploadedMediaCount > 0 && (
-              <div className="flex items-start gap-2 rounded border border-sky-500/30 bg-sky-500/10 px-2.5 py-2 text-[11px] text-sky-200">
-                <UploadCloud className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
-                <span>
-                  Free Cloud rendering will upload {unuploadedMediaCount} local media file
-                  {unuploadedMediaCount > 1 ? 's' : ''} via resumable chunked upload within your ₹0 storage cap.
-                </span>
+              <div className="space-y-2 rounded border border-sky-500/35 bg-sky-500/10 px-3 py-2.5 text-[11px] text-sky-100">
+                <div className="flex items-start gap-2">
+                  <UploadCloud className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <span>
+                    Remote rendering via{' '}
+                    <strong className="text-white">
+                      {connectedProvider?.providerName || 'FrameForge Compute Server'}
+                    </strong>{' '}
+                    requires temporarily uploading {unuploadedMediaCount} local media file
+                    {unuploadedMediaCount > 1 ? 's' : ''}. Files auto-expire and can be deleted anytime in Settings → Privacy &amp; CloudBoost.
+                  </span>
+                </div>
+
+                {!hasSessionConsent && (
+                  <div className="space-y-1.5 border-t border-sky-400/20 pt-2">
+                    <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-white">
+                      <input
+                        type="checkbox"
+                        checked={explicitUploadApproved}
+                        onChange={(e) => setExplicitUploadApproved(e.target.checked)}
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                      <span>I approve uploading these {unuploadedMediaCount} local asset(s) for this render</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-[11px] text-sky-200/90">
+                      <input
+                        type="checkbox"
+                        checked={rememberUploadForSession}
+                        onChange={(e) => setRememberUploadForSession(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-amber-500"
+                      />
+                      <span>Remember my upload approval for this provider during this session</span>
+                    </label>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -600,7 +682,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
               </button>
               <button
                 type="button"
-                disabled={isRendering}
+                disabled={isRendering || needsExplicitUploadConsent}
                 onClick={() => launchExport()}
                 className="flex items-center gap-1.5 rounded bg-amber-500 px-4 py-2 text-xs font-semibold text-[#0B0D10] hover:bg-amber-400 disabled:opacity-50"
               >

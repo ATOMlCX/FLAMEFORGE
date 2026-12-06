@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { FolderOpen, PanelLeftClose, SlidersHorizontal, WifiOff } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { useEditorStore } from './store/editorStore';
+import { useCloudBoostStore } from './store/cloudBoostStore';
+import { cloudBoostCredentialManager } from './cloudboost/credentialManager';
 import { saveProjectToCloud, subscribeToAuth } from './storage/firebase';
 import { useOnlineStatus } from './hooks/usePWA';
 import { usePlatformLayout } from './platform/platformAdapter';
@@ -14,6 +16,8 @@ import { TimelinePanel } from './components/TimelinePanel';
 import { ExportModal } from './components/ExportModal';
 import { SettingsModal } from './components/SettingsModal';
 import { AccountModal } from './components/AccountModal';
+import { LowPerformanceBanner } from './components/LowPerformanceBanner';
+import { CloudBoostWizardModal } from './components/CloudBoostWizardModal';
 import { MobileHybridToolbar, type MobileSheetTarget } from './components/MobileHybridToolbar';
 import { disposeMediaWorker } from './engine/mediaWorkerClient';
 import { proxyMediaManager } from './engine/proxyManager';
@@ -36,6 +40,17 @@ function Workstation() {
   const showToast = useEditorStore((s) => s.showToast);
   const toast = useEditorStore((s) => s.toast);
   const clearToast = useEditorStore((s) => s.clearToast);
+  const pendingRecovery = useEditorStore((s) => s.pendingRecovery);
+  const flushRecoverySnapshot = useEditorStore((s) => s.flushRecoverySnapshot);
+  const restoreRecoverySnapshot = useEditorStore((s) => s.restoreRecoverySnapshot);
+  const dismissRecoverySnapshot = useEditorStore((s) => s.dismissRecoverySnapshot);
+
+  const deviceCapabilities = useEditorStore((s) => s.deviceCapabilities);
+  const workloadProfile = useEditorStore((s) => s.workloadProfile);
+  const project = useEditorStore((s) => s.project);
+  const hydrateCloudBoost = useCloudBoostStore((s) => s.hydrateCloudBoost);
+  const refreshDeviceAssessment = useCloudBoostStore((s) => s.refreshDeviceAssessment);
+  const openCloudBoostWizard = useCloudBoostStore((s) => s.openWizard);
 
   const isOnline = useOnlineStatus();
   const layout = usePlatformLayout();
@@ -50,6 +65,7 @@ function Workstation() {
 
   const openSettings = useCallback(() => setSettingsOpen(true), []);
   const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const openCloudBoost = useCallback(() => openCloudBoostWizard(), [openCloudBoostWizard]);
   const openExport = useCallback(() => setExportOpen(true), []);
   const closeExport = useCallback(() => setExportOpen(false), []);
   const openAccount = useCallback(() => setAccountOpen(true), []);
@@ -57,19 +73,42 @@ function Workstation() {
 
   useEffect(() => {
     void hydrateFromStorage();
+    void hydrateCloudBoost();
     void initHybridProcessing();
     const unsub = subscribeToAuth(setUser);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushRecoverySnapshot();
+      }
+    };
     const onBeforeUnload = () => {
+      flushRecoverySnapshot();
+      cloudBoostCredentialManager.revokeAll();
       proxyMediaManager.cancelAll();
       proxyMediaManager.revokeAllProxyUrls();
       disposeMediaWorker();
     };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', flushRecoverySnapshot);
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', flushRecoverySnapshot);
       window.removeEventListener('beforeunload', onBeforeUnload);
       unsub();
     };
-  }, [hydrateFromStorage, initHybridProcessing]);
+  }, [hydrateFromStorage, hydrateCloudBoost, initHybridProcessing, flushRecoverySnapshot]);
+
+  // Keep CloudBoost smart device performance assessment updated as hardware telemetry & project load evolve
+  useEffect(() => {
+    if (!deviceCapabilities) return;
+    refreshDeviceAssessment({
+      capabilities: deviceCapabilities,
+      workload: workloadProfile,
+      project,
+      sustainedPlaybackDrops: Boolean(deviceCapabilities.playbackTelemetry?.sustainedDropDetected),
+    });
+  }, [deviceCapabilities, workloadProfile, project, refreshDeviceAssessment]);
 
   useEffect(() => {
     reevaluateHybridState(isOnline);
@@ -162,9 +201,40 @@ function Workstation() {
       <TopBar
         user={user}
         onOpenSettings={openSettings}
+        onOpenCloudBoost={openCloudBoost}
         onOpenExport={openExport}
         onOpenAccount={openAccount}
       />
+
+      <LowPerformanceBanner />
+
+      {pendingRecovery && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-100"
+        >
+          <span>
+            Unsaved edits for <strong className="font-semibold text-white">{pendingRecovery.project.name}</strong>{' '}
+            were recovered from {new Date(pendingRecovery.savedAt).toLocaleTimeString()}.
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void restoreRecoverySnapshot()}
+              className="rounded bg-amber-500 px-2.5 py-1 text-[11px] font-semibold text-[#0B0D10] hover:bg-amber-400"
+            >
+              Restore Unsaved Work
+            </button>
+            <button
+              type="button"
+              onClick={() => void dismissRecoverySnapshot()}
+              className="rounded border border-[#334155] px-2 py-1 text-[11px] text-[#CBD5E1] hover:bg-[#1B212C]"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Responsive Workspace Shell around One Shared Editing Engine */}
       {isMobile ? (
@@ -274,6 +344,7 @@ function Workstation() {
       {exportOpen && <ExportModal open={exportOpen} onClose={closeExport} />}
       {settingsOpen && <SettingsModal open={settingsOpen} onClose={closeSettings} />}
       {accountOpen && <AccountModal open={accountOpen} onClose={closeAccount} user={user} />}
+      <CloudBoostWizardModal />
 
       {/* Offline Mode Indicator */}
       {!isOnline && (

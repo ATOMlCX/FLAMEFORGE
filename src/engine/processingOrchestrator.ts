@@ -9,7 +9,8 @@ import type {
 } from '../types/hybrid';
 import { decideTaskRoute } from './hybridDecision';
 import { renderProjectLocally } from './localRenderEngine';
-import { resolveApiUrl } from '../platform/platformAdapter';
+import { buildApiAuthHeaders, resolveApiUrl } from '../platform/platformAdapter';
+import { getFirebaseIdToken } from '../storage/firebase';
 
 const CHUNK_SIZE_BYTES = 1024 * 1024; // 1 MB resilient resumable chunks
 
@@ -49,6 +50,30 @@ interface ResumableSessionState {
  */
 const activeUploadSessions = new Map<string, ResumableSessionState>();
 
+export interface CloudBoostRemoteTarget {
+  baseUrl: string;
+  bearerToken?: string;
+}
+
+function buildTargetUrl(path: string, target?: CloudBoostRemoteTarget): string {
+  if (target?.baseUrl) {
+    return `${target.baseUrl.replace(/\/+$/, '')}${path}`;
+  }
+  return resolveApiUrl(path);
+}
+
+async function buildTargetHeaders(
+  extra?: Record<string, string>,
+  target?: CloudBoostRemoteTarget
+): Promise<Record<string, string>> {
+  const merged: Record<string, string> = { ...(extra || {}) };
+  if (target?.bearerToken?.trim()) {
+    merged.Authorization = `Bearer ${target.bearerToken.trim()}`;
+    return buildApiAuthHeaders(merged, async () => null);
+  }
+  return buildApiAuthHeaders(merged, getFirebaseIdToken);
+}
+
 export async function resumableUploadMediaBlob(
   localAssetKey: string,
   blob: Blob,
@@ -57,18 +82,25 @@ export async function resumableUploadMediaBlob(
   options?: {
     signal?: AbortSignal;
     onProgress?: (bytesSent: number, bytesTotal: number) => void;
+    remoteTarget?: CloudBoostRemoteTarget;
   }
 ): Promise<ResumableUploadResult> {
   const signal = options?.signal;
+  const remoteTarget = options?.remoteTarget;
   const totalChunks = Math.max(1, Math.ceil(blob.size / CHUNK_SIZE_BYTES));
 
-  let session = activeUploadSessions.get(localAssetKey);
+  const sessionMapKey = remoteTarget?.baseUrl ? `${remoteTarget.baseUrl}::${localAssetKey}` : localAssetKey;
+  let session = activeUploadSessions.get(sessionMapKey);
   let receivedSet = new Set<number>();
 
   // Check if a previous upload session can be resumed
   if (session) {
     try {
-      const statusResp = await fetch(resolveApiUrl(`/api/uploads/${session.uploadId}/status`), { signal });
+      const statusHeaders = await buildTargetHeaders(undefined, remoteTarget);
+      const statusResp = await fetch(buildTargetUrl(`/api/uploads/${session.uploadId}/status`, remoteTarget), {
+        headers: statusHeaders,
+        signal,
+      });
       if (statusResp.ok) {
         const statusData = (await statusResp.json()) as {
           uploadId: string;
@@ -90,9 +122,10 @@ export async function resumableUploadMediaBlob(
 
   // Initialize new resumable session if none exists
   if (!session) {
-    const initResp = await fetch(resolveApiUrl('/api/uploads/init'), {
+    const initHeaders = await buildTargetHeaders({ 'Content-Type': 'application/json' }, remoteTarget);
+    const initResp = await fetch(buildTargetUrl('/api/uploads/init', remoteTarget), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: initHeaders,
       signal,
       body: JSON.stringify({
         fileName,
@@ -119,7 +152,7 @@ export async function resumableUploadMediaBlob(
       throw new Error(initData.error || 'Could not initialize resumable cloud upload.');
     }
     session = { uploadId: initData.uploadId, totalChunks };
-    activeUploadSessions.set(localAssetKey, session);
+    activeUploadSessions.set(sessionMapKey, session);
   }
 
   let bytesSent = 0;
@@ -139,9 +172,13 @@ export async function resumableUploadMediaBlob(
     }
 
     const chunkBlob = blob.slice(start, end);
-    const putResp = await fetch(resolveApiUrl(`/api/uploads/${session.uploadId}/chunk/${i}`), {
+    const chunkHeaders = await buildTargetHeaders(
+      { 'Content-Type': 'application/octet-stream' },
+      remoteTarget
+    );
+    const putResp = await fetch(buildTargetUrl(`/api/uploads/${session.uploadId}/chunk/${i}`, remoteTarget), {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/octet-stream' },
+      headers: chunkHeaders,
       body: chunkBlob,
       signal,
     });
@@ -155,8 +192,10 @@ export async function resumableUploadMediaBlob(
   }
 
   // Finalize & probe assembled file on server
-  const completeResp = await fetch(resolveApiUrl(`/api/uploads/${session.uploadId}/complete`), {
+  const completeHeaders = await buildTargetHeaders(undefined, remoteTarget);
+  const completeResp = await fetch(buildTargetUrl(`/api/uploads/${session.uploadId}/complete`, remoteTarget), {
     method: 'POST',
+    headers: completeHeaders,
     signal,
   });
   const completeData = (await completeResp.json()) as ResumableUploadResult & { error?: string };
@@ -164,7 +203,7 @@ export async function resumableUploadMediaBlob(
     throw new Error(completeData.error || 'Could not finalize uploaded media file.');
   }
 
-  activeUploadSessions.delete(localAssetKey);
+  activeUploadSessions.delete(sessionMapKey);
   return completeData;
 }
 
@@ -175,8 +214,10 @@ export async function requestCloudPreviewProxy(serverMediaId: string): Promise<{
   size: number;
   quota?: FreeCloudQuotaSnapshot;
 }> {
+  const headers = await buildApiAuthHeaders(undefined, getFirebaseIdToken);
   const resp = await fetch(resolveApiUrl(`/api/media/${encodeURIComponent(serverMediaId)}/proxy`), {
     method: 'POST',
+    headers,
   });
   const data = (await resp.json()) as {
     proxyUrl?: string;
@@ -198,8 +239,19 @@ export async function requestCloudPreviewProxy(serverMediaId: string): Promise<{
   if (!resp.ok || !data.proxyUrl) {
     throw new Error(data.error || 'Could not generate cloud preview proxy.');
   }
+  // Fetch proxy blob with auth headers into a local object URL so <video> plays under strict ownership checks
+  let resolvedProxyUrl = resolveApiUrl(data.proxyUrl);
+  try {
+    const proxyFetch = await fetch(resolvedProxyUrl, { headers });
+    if (proxyFetch.ok) {
+      const proxyBlob = await proxyFetch.blob();
+      resolvedProxyUrl = URL.createObjectURL(proxyBlob);
+    }
+  } catch {
+    // Keep server path if local blob conversion fails
+  }
   return {
-    proxyUrl: data.proxyUrl,
+    proxyUrl: resolvedProxyUrl,
     width: data.width || 854,
     height: data.height || 480,
     size: data.size || 0,
@@ -216,9 +268,11 @@ export interface ExportExecutionParams {
   capabilities: DeviceCapabilitiesReport;
   quota?: FreeCloudQuotaSnapshot | null;
   explicitTargetOverride?: ResolvedProcessingMode;
+  cloudBoostTarget?: CloudBoostRemoteTarget;
   retryCount?: number;
   onJobUpdate: (job: OrchestratedJob) => void;
   onAssetServerSynced?: (localMediaId: string, serverMediaId: string, serverUrl: string) => void;
+  onAssetUploadedAudit?: (assetName: string, sizeBytes: number) => void;
   onQuotaUpdate?: (quota: FreeCloudQuotaSnapshot) => void;
 }
 
@@ -376,10 +430,15 @@ export class ProcessingOrchestrator {
           const asset = params.mediaAssets.find((m) => m.id === localId);
           if (!asset) continue;
           if (asset.serverMediaId) {
-            const head = await fetch(resolveApiUrl(`/api/media/${encodeURIComponent(asset.serverMediaId)}`), {
-              method: 'HEAD',
-              signal: abortController.signal,
-            });
+            const headHeaders = await buildTargetHeaders(undefined, params.cloudBoostTarget);
+            const head = await fetch(
+              buildTargetUrl(`/api/media/${encodeURIComponent(asset.serverMediaId)}`, params.cloudBoostTarget),
+              {
+                method: 'HEAD',
+                headers: headHeaders,
+                signal: abortController.signal,
+              }
+            );
             if (head.ok) {
               mediaIdMap[localId] = asset.serverMediaId;
               continue;
@@ -412,6 +471,7 @@ export class ProcessingOrchestrator {
               asset.mimeType,
               {
                 signal: abortController.signal,
+                remoteTarget: params.cloudBoostTarget,
                 onProgress: (sent) => {
                   const totalSent = completedBytes + sent;
                   const pct = Math.min(28, Math.max(3, Math.round((totalSent / Math.max(1, totalBytes)) * 28)));
@@ -428,6 +488,7 @@ export class ProcessingOrchestrator {
             completedBytes += blob.size;
             mediaIdMap[asset.id] = uploaded.serverMediaId;
             params.onAssetServerSynced?.(asset.id, uploaded.serverMediaId, uploaded.serverUrl);
+            params.onAssetUploadedAudit?.(asset.name, blob.size);
             if (uploaded.quota) params.onQuotaUpdate?.(uploaded.quota);
           }
         }
@@ -436,16 +497,22 @@ export class ProcessingOrchestrator {
           throw new DOMException('Render cancelled by user', 'AbortError');
         }
 
-        // 2) Queue quota-capped Cloud FFmpeg render job
+        // 2) Queue quota-capped Cloud / CloudBoost BYOC FFmpeg render job
         emit({
           status: 'processing',
           progress: 30,
-          stage: 'Dispatching timeline to Limited-Free-Cloud FFmpeg worker',
+          stage: params.cloudBoostTarget
+            ? 'Dispatching timeline to your CloudBoost compute server'
+            : 'Dispatching timeline to Limited-Free-Cloud FFmpeg worker',
         });
 
-        const startResp = await fetch(resolveApiUrl('/api/render'), {
+        const renderHeaders = await buildTargetHeaders(
+          { 'Content-Type': 'application/json' },
+          params.cloudBoostTarget
+        );
+        const startResp = await fetch(buildTargetUrl('/api/render', params.cloudBoostTarget), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: renderHeaders,
           signal: abortController.signal,
           body: JSON.stringify({
             project: params.project,
@@ -485,9 +552,14 @@ export class ProcessingOrchestrator {
             throw new DOMException('Render cancelled by user', 'AbortError');
           }
 
-          const pollResp = await fetch(resolveApiUrl(`/api/render/${encodeURIComponent(startData.jobId)}`), {
-            signal: abortController.signal,
-          });
+          const pollHeaders = await buildTargetHeaders(undefined, params.cloudBoostTarget);
+          const pollResp = await fetch(
+            buildTargetUrl(`/api/render/${encodeURIComponent(startData.jobId)}`, params.cloudBoostTarget),
+            {
+              headers: pollHeaders,
+              signal: abortController.signal,
+            }
+          );
           if (!pollResp.ok) {
             throw new Error('Lost connection to Cloud FFmpeg Worker while polling progress.');
           }
@@ -495,11 +567,25 @@ export class ProcessingOrchestrator {
           const mappedPct = Math.min(99, Math.max(30, Math.round(30 + (cloudStatus.progress / 100) * 70)));
 
           if (cloudStatus.status === 'completed') {
+            let finalDownloadUrl = cloudStatus.downloadUrl
+              ? buildTargetUrl(cloudStatus.downloadUrl, params.cloudBoostTarget)
+              : undefined;
+            if (finalDownloadUrl) {
+              const dlHeaders = await buildTargetHeaders(undefined, params.cloudBoostTarget);
+              const dlResp = await fetch(finalDownloadUrl, {
+                headers: dlHeaders,
+                signal: abortController.signal,
+              });
+              if (dlResp.ok) {
+                const exportedBlob = await dlResp.blob();
+                finalDownloadUrl = URL.createObjectURL(exportedBlob);
+              }
+            }
             emit({
               status: 'completed',
               progress: 100,
               stage: 'Cloud FFmpeg render verified with ffprobe',
-              downloadUrl: cloudStatus.downloadUrl ? resolveApiUrl(cloudStatus.downloadUrl) : undefined,
+              downloadUrl: finalDownloadUrl,
               fileName: cloudStatus.fileName,
               fileSizeBytes: cloudStatus.fileSizeBytes,
               canRetry: false,
@@ -589,9 +675,14 @@ export class ProcessingOrchestrator {
     const cancel = async () => {
       abortController.abort();
       if (controlEntry.cloudJobId) {
-        await fetch(resolveApiUrl(`/api/render/${encodeURIComponent(controlEntry.cloudJobId)}`), {
-          method: 'DELETE',
-        }).catch(() => {});
+        const cancelHeaders = await buildTargetHeaders(undefined, params.cloudBoostTarget);
+        await fetch(
+          buildTargetUrl(`/api/render/${encodeURIComponent(controlEntry.cloudJobId)}`, params.cloudBoostTarget),
+          {
+            method: 'DELETE',
+            headers: cancelHeaders,
+          }
+        ).catch(() => {});
       }
     };
 

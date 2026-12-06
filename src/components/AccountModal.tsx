@@ -1,13 +1,15 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Cloud,
   CloudUpload,
+  Download,
   FolderPlus,
   HardDrive,
   Loader2,
   LogIn,
   LogOut,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
@@ -34,8 +36,11 @@ export const AccountModal: React.FC<AccountModalProps> = ({ open, onClose, user 
   const loadProjectById = useEditorStore((s) => s.loadProjectById);
   const loadCloudProjectData = useEditorStore((s) => s.loadCloudProjectData);
   const deleteSavedProject = useEditorStore((s) => s.deleteSavedProject);
+  const exportProjectBackupJson = useEditorStore((s) => s.exportProjectBackupJson);
+  const importProjectBackupJson = useEditorStore((s) => s.importProjectBackupJson);
   const showToast = useEditorStore((s) => s.showToast);
 
+  const backupInputRef = useRef<HTMLInputElement>(null);
   const [newProjectTitle, setNewProjectTitle] = useState('');
   const [cloudProjects, setCloudProjects] = useState<CloudProjectSummary[]>([]);
   const [busy, setBusy] = useState(false);
@@ -139,14 +144,58 @@ export const AccountModal: React.FC<AccountModalProps> = ({ open, onClose, user 
             </button>
           </form>
 
-          {/* Local IndexedDB Projects */}
+          {/* Local IndexedDB Projects + Portable Backup/Restore */}
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-[#94A3B8]">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[#94A3B8]">
               <span className="flex items-center gap-1.5 font-semibold text-white">
                 <HardDrive className="h-3.5 w-3.5 text-amber-400" />
-                Local Projects (Offline IndexedDB)
+                Local Projects ({savedProjects.length})
               </span>
-              <span className="font-mono tabular-nums">{savedProjects.length}</span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  ref={backupInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    const text = await file.text();
+                    const res = await importProjectBackupJson(text);
+                    if (res.ok) onClose();
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const json = exportProjectBackupJson();
+                    const blob = new Blob([json], { type: 'application/json' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    const slug = (project.name || 'frameforge_project')
+                      .replace(/[^a-zA-Z0-9_-]/g, '_')
+                      .slice(0, 48);
+                    a.href = url;
+                    a.download = `${slug}.frameforge.json`;
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    showToast('success', `Exported backup "${slug}.frameforge.json"`);
+                  }}
+                  className="flex items-center gap-1 rounded border border-[#2B3342] bg-[#161B25] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-amber-500/60 hover:text-white"
+                >
+                  <Download className="h-3 w-3 text-amber-400" />
+                  <span>Backup</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => backupInputRef.current?.click()}
+                  className="flex items-center gap-1 rounded border border-[#2B3342] bg-[#161B25] px-2 py-1 text-[11px] text-[#CBD5E1] hover:border-amber-500/60 hover:text-white"
+                >
+                  <Upload className="h-3 w-3 text-amber-400" />
+                  <span>Restore</span>
+                </button>
+              </div>
             </div>
 
             <div className="space-y-1.5">

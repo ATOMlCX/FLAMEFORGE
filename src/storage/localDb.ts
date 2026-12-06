@@ -38,11 +38,18 @@ export interface LocalSettingRecord {
   value: string;
 }
 
+export interface LocalRecoverySnapshotRecord {
+  projectId: string;
+  project: ProjectData;
+  savedAt: number;
+}
+
 class FrameForgeDatabase extends Dexie {
   projects!: Table<LocalProjectRecord, string>;
   mediaBlobs!: Table<LocalMediaRecord, string>;
   proxyBlobs!: Table<LocalProxyRecord, string>;
   settings!: Table<LocalSettingRecord, string>;
+  recoverySnapshots!: Table<LocalRecoverySnapshotRecord, string>;
 
   constructor() {
     super('FrameForgeStudioDB');
@@ -56,6 +63,13 @@ class FrameForgeDatabase extends Dexie {
       mediaBlobs: 'id, projectId, updatedAt',
       proxyBlobs: 'mediaId, projectId, sourceFingerprint, updatedAt',
       settings: 'key',
+    });
+    this.version(3).stores({
+      projects: 'id, updatedAt',
+      mediaBlobs: 'id, projectId, updatedAt',
+      proxyBlobs: 'mediaId, projectId, sourceFingerprint, updatedAt',
+      settings: 'key',
+      recoverySnapshots: 'projectId, savedAt',
     });
   }
 }
@@ -90,6 +104,7 @@ export async function deleteLocalProject(projectId: string): Promise<void> {
   await localDb.projects.delete(projectId);
   await localDb.mediaBlobs.where('projectId').equals(projectId).delete();
   await localDb.proxyBlobs.where('projectId').equals(projectId).delete();
+  await localDb.recoverySnapshots.delete(projectId);
 }
 
 export async function saveLocalMediaBlob(projectId: string, asset: MediaAsset, blob: Blob): Promise<void> {
@@ -149,4 +164,23 @@ export async function saveLocalSetting(key: string, value: string): Promise<void
 export async function loadLocalSetting(key: string): Promise<string | null> {
   const row = await localDb.settings.get(key);
   return row?.value ?? null;
+}
+
+export async function saveRecoverySnapshot(project: ProjectData): Promise<void> {
+  await localDb.recoverySnapshots.put({
+    projectId: project.id,
+    project,
+    savedAt: Date.now(),
+  });
+}
+
+export async function loadRecoverySnapshot(
+  projectId: string
+): Promise<LocalRecoverySnapshotRecord | null> {
+  const row = await localDb.recoverySnapshots.get(projectId);
+  return row ?? null;
+}
+
+export async function clearRecoverySnapshot(projectId: string): Promise<void> {
+  await localDb.recoverySnapshots.delete(projectId);
 }

@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowRightLeft,
   Captions,
   Cloud,
@@ -8,6 +9,7 @@ import {
   Film,
   FolderOpen,
   LayoutTemplate,
+  Link2,
   Loader2,
   Mic,
   Music,
@@ -36,7 +38,9 @@ import { formatDurationShort } from '../engine/timebase';
 import { VoiceoverRecorder } from '../engine/audio';
 import { generateSRT } from '../engine/srt';
 import { AIStudioPanel } from './AIStudioPanel';
-import { resolveApiUrl } from '../platform/platformAdapter';
+import { findMissingMediaAssets } from '../engine/projectBackup';
+import { buildApiAuthHeaders, resolveApiUrl } from '../platform/platformAdapter';
+import { getFirebaseIdToken } from '../storage/firebase';
 import type { CaptionSegment } from '../types/project';
 
 const NAV_TABS: Array<{ id: LeftSidebarTab; label: string; icon: React.FC<{ className?: string }> }> = [
@@ -65,7 +69,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
   const selectedClipIds = useEditorStore((s) => s.selectedClipIds);
   const isImporting = useEditorStore((s) => s.isImporting);
 
+  const mediaBlobs = useEditorStore((s) => s.mediaBlobs);
   const importMediaFiles = useEditorStore((s) => s.importMediaFiles);
+  const relinkMediaAsset = useEditorStore((s) => s.relinkMediaAsset);
   const importRecordedAudioBlob = useEditorStore((s) => s.importRecordedAudioBlob);
   const generateSampleMedia = useEditorStore((s) => s.generateSampleMedia);
   const renameMediaAsset = useEditorStore((s) => s.renameMediaAsset);
@@ -92,6 +98,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
   const showToast = useEditorStore((s) => s.showToast);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const relinkInputRef = useRef<HTMLInputElement>(null);
+  const relinkTargetIdRef = useRef<string | null>(null);
   const srtInputRef = useRef<HTMLInputElement>(null);
   const recorderRef = useRef<VoiceoverRecorder | null>(null);
 
@@ -114,6 +122,11 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
     if (!q) return mediaAssets;
     return mediaAssets.filter((m) => m.name.toLowerCase().includes(q));
   }, [mediaAssets, mediaQuery]);
+
+  const missingMedia = useMemo(
+    () => findMissingMediaAssets(project, mediaAssets, mediaBlobs),
+    [project, mediaAssets, mediaBlobs]
+  );
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -162,9 +175,10 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
 
     setIsTranscribing(true);
     try {
+      const headers = await buildApiAuthHeaders({ 'Content-Type': 'application/json' }, getFirebaseIdToken);
       const resp = await fetch(resolveApiUrl('/api/ai/transcribe'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           serverMediaId: mediaWithAudio.serverMediaId,
           durationHint: mediaWithAudio.duration,
@@ -320,6 +334,57 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
             </div>
 
             <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
+              <input
+                ref={relinkInputRef}
+                type="file"
+                accept="video/*,audio/*,image/*,.mp4,.mov,.webm,.mkv,.mp3,.wav,.aac,.m4a,.ogg,.png,.jpg,.jpeg,.webp"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  const targetId = relinkTargetIdRef.current;
+                  e.target.value = '';
+                  relinkTargetIdRef.current = null;
+                  if (file && targetId) {
+                    void relinkMediaAsset(targetId, file);
+                  }
+                }}
+              />
+
+              {missingMedia.length > 0 && (
+                <div className="space-y-1.5 rounded border border-amber-500/45 bg-amber-500/10 p-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-300">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    <span>Missing Media ({missingMedia.length})</span>
+                  </div>
+                  {missingMedia.map((item) => (
+                    <div
+                      key={item.mediaId}
+                      className="flex items-center justify-between gap-2 rounded bg-[#0D1016]/80 px-2 py-1.5 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate font-medium text-white" title={item.expectedName}>
+                          {item.expectedName}
+                        </div>
+                        <div className="text-[10px] text-[#94A3B8]">
+                          {item.expectedKind} · used in {item.clipCount} clip{item.clipCount > 1 ? 's' : ''}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          relinkTargetIdRef.current = item.mediaId;
+                          relinkInputRef.current?.click();
+                        }}
+                        className="flex shrink-0 items-center gap-1 rounded bg-amber-500 px-2 py-1 text-[10px] font-semibold text-[#0B0D10] hover:bg-amber-400"
+                      >
+                        <Link2 className="h-3 w-3" />
+                        <span>Relink</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {filteredMedia.length === 0 ? (
                 <div className="rounded border border-[#1E2430] bg-[#12161E] p-4 text-center">
                   <p className="text-xs font-medium text-[#CBD5E1]">No media imported yet</p>

@@ -43,22 +43,35 @@ import {
   trimClipBounds,
 } from '../engine/timebase';
 import { COLOR_PRESETS, EFFECT_CATALOG, PROJECT_TEMPLATES, STICKER_PRESETS, TEXT_PRESETS } from '../engine/presets';
-import { resolveApiUrl } from '../platform/platformAdapter';
+import { buildApiAuthHeaders, resolveApiUrl } from '../platform/platformAdapter';
+import { getFirebaseIdToken } from '../storage/firebase';
 import { analyzeAudioBlob } from '../engine/audio';
 import { applyAIEditPlan } from '../engine/aiOperations';
 import { parseSRT } from '../engine/srt';
 import {
   clearProjectProxyBlobs,
+  clearRecoverySnapshot,
   deleteLocalMediaBlob,
   deleteLocalProject,
   loadAllLocalProjects,
   loadLastLocalProject,
   loadLocalSetting,
   loadProjectMediaBlobs,
+  loadRecoverySnapshot,
   saveLocalMediaBlob,
   saveLocalProject,
   saveLocalSetting,
+  saveRecoverySnapshot,
 } from '../storage/localDb';
+import {
+  createProjectBackupPayload,
+  findMissingMediaAssets,
+  parseAndValidateProjectBackup,
+} from '../engine/projectBackup';
+import {
+  checkImportedMediaCompatibility,
+  probeBrowserCodecSupport,
+} from '../engine/mediaCodecSupport';
 import { deviceCapabilityManager } from '../engine/deviceCapabilityManager';
 import { classifyDeviceTier, evaluateProjectWorkload, resolveHybridProcessingMode } from '../engine/hybridDecision';
 import {
@@ -131,6 +144,7 @@ interface EditorState {
   historyPast: ProjectData[];
   historyFuture: ProjectData[];
   saveStatus: 'saved' | 'saving' | 'unsaved';
+  pendingRecovery: { project: ProjectData; savedAt: number } | null;
   isHydrated: boolean;
   isImporting: boolean;
   aiMessages: AIMessage[];
@@ -166,9 +180,14 @@ interface EditorState {
   generateProxyForAsset: (mediaId: string) => Promise<void>;
   updateAssetServerSync: (localMediaId: string, serverMediaId: string, serverUrl: string) => void;
 
-  // Lifecycle & persistence
+  // Lifecycle, crash recovery, backup & persistence
   hydrateFromStorage: () => Promise<void>;
   saveProjectNow: () => Promise<void>;
+  flushRecoverySnapshot: () => void;
+  restoreRecoverySnapshot: () => Promise<void>;
+  dismissRecoverySnapshot: () => Promise<void>;
+  exportProjectBackupJson: () => string;
+  importProjectBackupJson: (rawJson: string) => Promise<{ ok: boolean; error?: string; missingMediaCount?: number }>;
   createNewProject: (name?: string) => Promise<void>;
   loadProjectById: (projectId: string) => Promise<void>;
   loadCloudProjectData: (projectData: ProjectData) => Promise<void>;
@@ -201,6 +220,7 @@ interface EditorState {
 
   // Media management
   importMediaFiles: (files: FileList | File[]) => Promise<void>;
+  relinkMediaAsset: (missingMediaId: string, file: File) => Promise<void>;
   importRecordedAudioBlob: (blob: Blob, name?: string) => Promise<void>;
   generateSampleMedia: (variant?: 'cinematic' | 'neon_action' | 'studio_beat') => Promise<MediaAsset | null>;
   renameMediaAsset: (mediaId: string, newName: string) => Promise<void>;
@@ -264,9 +284,52 @@ const SUPPORTED_EXTENSIONS = new Set([
   'mp4', 'mov', 'webm', 'mkv', 'mp3', 'wav', 'aac', 'm4a', 'ogg', 'png', 'jpg', 'jpeg', 'webp',
 ]);
 
+const EMERGENCY_RECOVERY_KEY = 'frameforge_emergency_recovery_v1';
+
 let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
 
+function writeEmergencyRecoverySync(project: ProjectData) {
+  if (typeof window === 'undefined') return;
+  try {
+    const serialized = JSON.stringify({ project, savedAt: Date.now() });
+    if (serialized.length < 2 * 1024 * 1024) {
+      window.localStorage.setItem(EMERGENCY_RECOVERY_KEY, serialized);
+    }
+  } catch {
+    // Ignore localStorage quota/privacy errors; IndexedDB recovery remains active
+  }
+}
+
+function readEmergencyRecoverySync(): { project: ProjectData; savedAt: number } | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(EMERGENCY_RECOVERY_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { project?: ProjectData; savedAt?: number };
+    if (parsed?.project?.id && typeof parsed.savedAt === 'number') {
+      return { project: parsed.project, savedAt: parsed.savedAt };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function clearEmergencyRecoverySync() {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(EMERGENCY_RECOVERY_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 function scheduleAutosave(getState: () => EditorState) {
+  // Immediately snapshot unsaved work so sudden tab crash/reload never loses recent edits
+  const currentProject = getState().project;
+  writeEmergencyRecoverySync(currentProject);
+  void saveRecoverySnapshot(currentProject).catch(() => {});
+
   if (autosaveTimer) clearTimeout(autosaveTimer);
   autosaveTimer = setTimeout(() => {
     void getState().saveProjectNow();
@@ -569,6 +632,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     historyPast: [],
     historyFuture: [],
     saveStatus: 'saved',
+    pendingRecovery: null,
     isHydrated: false,
     isImporting: false,
     aiMessages: [],
@@ -607,7 +671,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
     fetchCloudQuota: async () => {
       set({ isRefreshingQuota: true });
       try {
-        const resp = await fetch(resolveApiUrl('/api/cloud/quota'));
+        const headers = await buildApiAuthHeaders(undefined, getFirebaseIdToken);
+        const resp = await fetch(resolveApiUrl('/api/cloud/quota'), { headers });
         if (!resp.ok) {
           set({ isRefreshingQuota: false });
           return null;
@@ -626,7 +691,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     clearCloudWorkspaceStorage: async () => {
       try {
-        const resp = await fetch(resolveApiUrl('/api/cloud/storage/cleanup'), { method: 'POST' });
+        const headers = await buildApiAuthHeaders(undefined, getFirebaseIdToken);
+        const resp = await fetch(resolveApiUrl('/api/cloud/storage/cleanup'), {
+          method: 'POST',
+          headers,
+        });
         const data = (await resp.json()) as {
           ok?: boolean;
           removedItems?: number;
@@ -902,6 +971,29 @@ export const useEditorStore = create<EditorState>((set, get) => {
           blobs[item.asset.id] = item.blob;
         }
 
+        // Detect unsaved crash-recovery snapshot newer than last clean IndexedDB save
+        let pendingRecovery: { project: ProjectData; savedAt: number } | null = null;
+        try {
+          const idbRecovery = await loadRecoverySnapshot(activeProject.id);
+          const syncRecovery = readEmergencyRecoverySync();
+          const candidate =
+            syncRecovery &&
+            syncRecovery.project.id === activeProject.id &&
+            (!idbRecovery || syncRecovery.savedAt >= idbRecovery.savedAt)
+              ? syncRecovery
+              : idbRecovery
+                ? { project: idbRecovery.project, savedAt: idbRecovery.savedAt }
+                : null;
+          if (candidate && candidate.savedAt > (activeProject.updatedAt || 0) + 1200) {
+            pendingRecovery = candidate;
+          } else {
+            clearEmergencyRecoverySync();
+            void clearRecoverySnapshot(activeProject.id).catch(() => {});
+          }
+        } catch {
+          // ignore recovery probe errors
+        }
+
         const nextAdaptive = adaptiveController.setSetting(normalizedPreview);
         set({
           project: activeProject,
@@ -910,9 +1002,18 @@ export const useEditorStore = create<EditorState>((set, get) => {
           mediaBlobs: blobs,
           proxyStatuses: restoredProxyStatuses,
           adaptivePreview: nextAdaptive,
+          pendingRecovery,
           isHydrated: true,
           saveStatus: 'saved',
         });
+
+        const missing = findMissingMediaAssets(activeProject, assets, blobs);
+        if (missing.length > 0) {
+          get().showToast(
+            'info',
+            `${missing.length} media file(s) need relinking in the Media bin.`
+          );
+        }
       } catch {
         set({ isHydrated: true });
       }
@@ -923,11 +1024,123 @@ export const useEditorStore = create<EditorState>((set, get) => {
       try {
         const proj = get().project;
         await saveLocalProject(proj);
+        clearEmergencyRecoverySync();
+        await clearRecoverySnapshot(proj.id).catch(() => {});
         const all = await loadAllLocalProjects();
         set({ saveStatus: 'saved', savedProjects: all });
       } catch {
         set({ saveStatus: 'unsaved' });
       }
+    },
+
+    flushRecoverySnapshot: () => {
+      const state = get();
+      if (state.saveStatus !== 'saved') {
+        writeEmergencyRecoverySync(state.project);
+        void saveRecoverySnapshot(state.project).catch(() => {});
+      }
+    },
+
+    restoreRecoverySnapshot: async () => {
+      const pending = get().pendingRecovery;
+      if (!pending) return;
+      const recovered: ProjectData = {
+        ...pending.project,
+        previewQuality: normalizePreviewQuality(pending.project.previewQuality),
+        updatedAt: Date.now(),
+      };
+      await saveLocalProject(recovered);
+      clearEmergencyRecoverySync();
+      await clearRecoverySnapshot(recovered.id).catch(() => {});
+      const all = await loadAllLocalProjects();
+      set({
+        project: recovered,
+        savedProjects: all,
+        pendingRecovery: null,
+        saveStatus: 'saved',
+      });
+      get().showToast('success', `Recovered unsaved session for "${recovered.name}".`);
+    },
+
+    dismissRecoverySnapshot: async () => {
+      const pending = get().pendingRecovery;
+      clearEmergencyRecoverySync();
+      if (pending) {
+        await clearRecoverySnapshot(pending.project.id).catch(() => {});
+      }
+      set({ pendingRecovery: null });
+    },
+
+    exportProjectBackupJson: () => {
+      const state = get();
+      const payload = createProjectBackupPayload(state.project, state.mediaAssets);
+      return JSON.stringify(payload, null, 2);
+    },
+
+    importProjectBackupJson: async (rawJson) => {
+      const parsed = parseAndValidateProjectBackup(rawJson);
+      if (!parsed.ok) {
+        get().showToast('error', parsed.error);
+        return { ok: false, error: parsed.error };
+      }
+
+      proxyMediaManager.cancelAll();
+      revokeMediaAssetsUrls(get().mediaAssets);
+
+      const restoredProject = parsed.project;
+      await saveLocalProject(restoredProject);
+      const all = await loadAllLocalProjects();
+      const storedMedia = await loadProjectMediaBlobs(restoredProject.id);
+      const assets: MediaAsset[] = [];
+      const blobs: Record<string, Blob> = {};
+      const restoredProxyStatuses: Record<string, ProxyAssetStatus> = {};
+
+      for (const item of storedMedia) {
+        const fp = item.asset.sourceFingerprint || computeMediaFingerprint(item.asset);
+        const cachedProxy =
+          item.asset.type === 'video'
+            ? await proxyMediaManager.restoreCachedProxy({ ...item.asset, sourceFingerprint: fp })
+            : null;
+        if (cachedProxy) restoredProxyStatuses[item.asset.id] = cachedProxy.status;
+        assets.push({
+          ...item.asset,
+          sourceFingerprint: fp,
+          objectUrl: URL.createObjectURL(item.blob),
+          proxyObjectUrl: cachedProxy?.proxyObjectUrl,
+          proxyResolution: cachedProxy?.status.resolution,
+        });
+        blobs[item.asset.id] = item.blob;
+      }
+
+      const nextAdaptive = adaptiveController.setSetting(
+        normalizePreviewQuality(restoredProject.previewQuality)
+      );
+      set({
+        project: restoredProject,
+        savedProjects: all,
+        mediaAssets: assets,
+        mediaBlobs: blobs,
+        proxyStatuses: restoredProxyStatuses,
+        adaptivePreview: nextAdaptive,
+        pendingRecovery: null,
+        selectedClipIds: [],
+        playheadTime: 0,
+        isPlaying: false,
+        historyPast: [],
+        historyFuture: [],
+        saveStatus: 'saved',
+      });
+
+      const missing = findMissingMediaAssets(restoredProject, assets, blobs);
+      if (missing.length > 0) {
+        get().showToast(
+          'info',
+          `Restored "${restoredProject.name}". Relink ${missing.length} local media file(s) in the Media bin.`
+        );
+      } else {
+        get().showToast('success', `Restored backup "${restoredProject.name}"`);
+      }
+      return { ok: true, missingMediaCount: missing.length };
     },
 
     createNewProject: async (name) => {
@@ -1168,7 +1381,16 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const newBlobs: Record<string, Blob> = {};
       const errors: string[] = [];
 
+      const codecSupport = probeBrowserCodecSupport();
       for (const file of files) {
+        const compat = checkImportedMediaCompatibility(file.name, file.type, codecSupport);
+        if (!compat.supported) {
+          errors.push(compat.error || `"${file.name}" is not a supported format.`);
+          continue;
+        }
+        if (compat.warning) {
+          get().showToast('info', compat.warning);
+        }
         const kind = classifyMediaType(file.name, file.type);
         if (!kind) {
           errors.push(`"${file.name}" is not a supported format (use MP4, MOV, WEBM, MP3, WAV, AAC, PNG, JPG, WEBP).`);
@@ -1293,6 +1515,69 @@ export const useEditorStore = create<EditorState>((set, get) => {
       }
     },
 
+    relinkMediaAsset: async (missingMediaId, file) => {
+      const mediaType = classifyMediaType(file.name, file.type);
+      if (!mediaType) {
+        get().showToast('error', `Unsupported media format for "${file.name}".`);
+        return;
+      }
+      set({ isImporting: true });
+      try {
+        const objectUrl = URL.createObjectURL(file);
+        const localMeta = await generateThumbnailForFile(file, mediaType, objectUrl);
+        let waveform: number[] | undefined;
+        let beatMarkers: number[] | undefined;
+        if (mediaType === 'audio' || mediaType === 'video') {
+          const analysis = await analyzeAudioBlob(file, 140);
+          waveform = analysis.waveform;
+          beatMarkers = analysis.beatMarkers;
+        }
+
+        const assetBase: MediaAsset = {
+          id: missingMediaId,
+          name: file.name,
+          type: mediaType,
+          mimeType: file.type || (mediaType === 'video' ? 'video/mp4' : mediaType === 'audio' ? 'audio/mpeg' : 'image/png'),
+          size: file.size,
+          duration: localMeta.duration,
+          width: localMeta.width,
+          height: localMeta.height,
+          fps: 30,
+          objectUrl,
+          thumbnailUrl: localMeta.thumbnailUrl,
+          waveform,
+          beatMarkers,
+          createdAt: Date.now(),
+        };
+        const asset: MediaAsset = {
+          ...assetBase,
+          sourceFingerprint: computeMediaFingerprint(assetBase),
+        };
+
+        await saveLocalMediaBlob(get().project.id, asset, file);
+
+        set((state) => {
+          const existing = state.mediaAssets.find((a) => a.id === missingMediaId);
+          if (existing?.objectUrl) URL.revokeObjectURL(existing.objectUrl);
+          if (existing?.proxyObjectUrl) URL.revokeObjectURL(existing.proxyObjectUrl);
+          const remaining = state.mediaAssets.filter((a) => a.id !== missingMediaId);
+          return {
+            mediaAssets: [asset, ...remaining],
+            mediaBlobs: { ...state.mediaBlobs, [missingMediaId]: file },
+            isImporting: false,
+          };
+        });
+
+        if (mediaType === 'video') {
+          enqueueProxyForAssetInternal(asset, file, false);
+        }
+        get().showToast('success', `Relinked "${file.name}" — all timeline cuts and effects preserved.`);
+      } catch (err) {
+        set({ isImporting: false });
+        get().showToast('error', err instanceof Error ? err.message : 'Failed to relink media file.');
+      }
+    },
+
     importRecordedAudioBlob: async (blob, name) => {
       const file = new File([blob], name || `Voiceover_${new Date().toLocaleTimeString().replace(/[:\s]/g, '_')}.webm`, {
         type: blob.type || 'audio/webm',
@@ -1307,9 +1592,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
     generateSampleMedia: async (variant = 'cinematic') => {
       set({ isImporting: true });
       try {
+        const jsonHeaders = await buildApiAuthHeaders({ 'Content-Type': 'application/json' }, getFirebaseIdToken);
         const resp = await fetch(resolveApiUrl('/api/media/generate-sample'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: jsonHeaders,
           body: JSON.stringify({ variant }),
         });
         if (!resp.ok) {
@@ -1328,7 +1614,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
           fps: number;
         };
 
-        const mediaResp = await fetch(resolveApiUrl(meta.serverUrl));
+        const mediaHeaders = await buildApiAuthHeaders(undefined, getFirebaseIdToken);
+        const mediaResp = await fetch(resolveApiUrl(meta.serverUrl), { headers: mediaHeaders });
+        if (!mediaResp.ok) {
+          throw new Error('Could not download generated sample footage from server.');
+        }
         const blob = await mediaResp.blob();
         const objectUrl = URL.createObjectURL(blob);
         const localMeta = await generateThumbnailForFile(blob, 'video', objectUrl);
@@ -2254,9 +2544,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
       try {
         const previewFrameBase64 = includeFrame ? get().frameCaptureFn?.() ?? undefined : undefined;
+        const headers = await buildApiAuthHeaders({ 'Content-Type': 'application/json' }, getFirebaseIdToken);
         const resp = await fetch(resolveApiUrl('/api/ai/edit'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             instruction: trimmed,
             mode,
