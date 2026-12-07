@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
 import {
+  Activity,
   AudioLines,
   Diamond,
+  Eye,
   FlipHorizontal2,
   FlipVertical2,
   Gauge,
@@ -91,9 +93,12 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({ fullW
   const pausedPlayheadBucket = useEditorStore((s) => (s.isPlaying ? -1 : Math.round(s.playheadTime * 15)));
   const activeTab = useEditorStore((s) => s.activeInspectorTab);
   const compareBeforeAfter = useEditorStore((s) => s.compareBeforeAfter);
+  const scopesPanelOpen = useEditorStore((s) => s.scopesPanelOpen);
 
   const setActiveTab = useEditorStore((s) => s.setActiveInspectorTab);
   const setCompareBeforeAfter = useEditorStore((s) => s.setCompareBeforeAfter);
+  const setScopesPanelOpen = useEditorStore((s) => s.setScopesPanelOpen);
+  const openEffectPreview = useEditorStore((s) => s.openEffectPreview);
   const updateClipTransform = useEditorStore((s) => s.updateClipTransform);
   const updateClipColor = useEditorStore((s) => s.updateClipColor);
   const applyColorPresetToClip = useEditorStore((s) => s.applyColorPresetToClip);
@@ -612,6 +617,29 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({ fullW
 
           {activeTab === 'color' && (
             <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setScopesPanelOpen(!scopesPanelOpen)}
+                  className={`flex items-center justify-center gap-1 rounded border py-1.5 text-[11px] font-medium ${
+                    scopesPanelOpen
+                      ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300'
+                      : 'border-[#252C38] bg-[#141821] text-[#CBD5E1] hover:text-white'
+                  }`}
+                >
+                  <Activity className="h-3 w-3" />
+                  <span>{scopesPanelOpen ? 'Scopes: ON' : 'Video Scopes'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openEffectPreview('color_adjust:manual_grade')}
+                  className="flex items-center justify-center gap-1 rounded border border-[#252C38] bg-[#141821] py-1.5 text-[11px] font-medium text-amber-300 hover:border-amber-500/50"
+                >
+                  <Eye className="h-3 w-3" />
+                  <span>Preview Lab</span>
+                </button>
+              </div>
+
               <div className="flex items-center justify-between gap-2">
                 <button
                   type="button"
@@ -680,6 +708,13 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({ fullW
               <SliderRow label="Fade" value={clip.color.fade} min={0} max={100} onChange={(v) => updateClipColor(clip.id, { fade: v })} />
               <SliderRow label="Vignette" value={clip.color.vignette} min={0} max={100} onChange={(v) => updateClipColor(clip.id, { vignette: v })} />
               <SliderRow label="HSL Hue Shift" value={clip.color.hueShift} min={-180} max={180} suffix="°" onChange={(v) => updateClipColor(clip.id, { hueShift: v })} />
+
+              <div className="space-y-2 border-t border-[#1E2430] pt-3">
+                <div className="text-[11px] font-semibold text-[#CBD5E1]">RGB Channel Balance</div>
+                <SliderRow label="Red Balance" value={clip.color.rgbR} min={-50} max={50} onChange={(v) => updateClipColor(clip.id, { rgbR: v })} />
+                <SliderRow label="Green Balance" value={clip.color.rgbG} min={-50} max={50} onChange={(v) => updateClipColor(clip.id, { rgbG: v })} />
+                <SliderRow label="Blue Balance" value={clip.color.rgbB} min={-50} max={50} onChange={(v) => updateClipColor(clip.id, { rgbB: v })} />
+              </div>
             </div>
           )}
 
@@ -738,6 +773,19 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({ fullW
                   <option value="bass_boost">Sub Bass Boost</option>
                 </select>
               </label>
+
+              <button
+                type="button"
+                onClick={() =>
+                  openEffectPreview(
+                    `audio:${clip.audio.audioEffect === 'none' ? 'studio_voice' : clip.audio.audioEffect}`
+                  )
+                }
+                className="flex w-full items-center justify-center gap-1.5 rounded border border-[#252C38] bg-[#141821] py-1.5 text-[11px] font-medium text-amber-300 hover:border-amber-500/50"
+              >
+                <Eye className="h-3.5 w-3.5" />
+                <span>Audition Audio Effect Preview</span>
+              </button>
             </div>
           )}
 

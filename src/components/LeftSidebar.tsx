@@ -6,6 +6,7 @@ import {
   Captions,
   Cloud,
   Download,
+  Eye,
   Film,
   FolderOpen,
   LayoutTemplate,
@@ -95,6 +96,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
   const updateCaptionStyle = useEditorStore((s) => s.updateCaptionStyle);
   const setCaptionsFromTranscription = useEditorStore((s) => s.setCaptionsFromTranscription);
   const toggleTrackProp = useEditorStore((s) => s.toggleTrackProp);
+  const openEffectPreview = useEditorStore((s) => s.openEffectPreview);
   const showToast = useEditorStore((s) => s.showToast);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -592,6 +594,35 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
             </div>
 
             <div className="border-t border-[#222834] pt-3">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="text-[11px] font-medium text-[#94A3B8]">Audio DSP Effects (Preview)</span>
+                <span className="text-[10px] text-[#64748B]">Web Audio</span>
+              </div>
+              <div className="space-y-1.5">
+                {[
+                  { id: 'studio_voice', label: 'Studio Voice Clarity', desc: 'Vocal presence EQ & dynamics' },
+                  { id: 'cinema_reverb', label: 'Cinema Hall Reverb', desc: 'Spatial convolution tail' },
+                  { id: 'radio', label: 'Broadcast Radio', desc: 'Band-limited retro filter' },
+                  { id: 'bass_boost', label: 'Sub Bass Boost', desc: 'Punchy low-shelf boost' },
+                ].map((afx) => (
+                  <button
+                    key={afx.id}
+                    type="button"
+                    data-testid={`preview-audio-${afx.id}`}
+                    onClick={() => openEffectPreview(`audio:${afx.id}`)}
+                    className="flex w-full items-center justify-between gap-2 rounded border border-[#222834] bg-[#141821] px-2.5 py-2 text-left transition-colors hover:border-amber-500/60"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-medium text-white">{afx.label}</div>
+                      <div className="truncate text-[10px] text-[#7C8798]">{afx.desc}</div>
+                    </div>
+                    <Eye className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="border-t border-[#222834] pt-3">
               <div className="mb-2 text-[11px] font-medium text-[#94A3B8]">Track Mixer</div>
               <div className="space-y-2">
                 {project.tracks
@@ -634,29 +665,45 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
             <div>
               <h2 className="text-xs font-semibold text-white">Typography & Motion Titles</h2>
               <p className="mt-1 text-[11px] text-[#94A3B8]">
-                Click any title preset to insert an animated text layer at the playhead.
+                Click any title to preview live fonts, animation, and styling before inserting, or press + to add directly.
               </p>
             </div>
 
             <div className="space-y-2">
               {TEXT_PRESETS.map((preset) => (
-                <button
+                <div
                   key={preset.id}
-                  type="button"
-                  onClick={() => addTextPresetToTimeline(preset.id)}
-                  className="flex w-full flex-col items-start gap-1 rounded border border-[#222834] bg-[#141821] p-2.5 text-left transition-colors hover:border-amber-500/60"
+                  className="flex w-full flex-col gap-1.5 rounded border border-[#222834] bg-[#141821] p-2.5 transition-colors hover:border-amber-500/60"
                 >
-                  <div className="flex w-full items-center justify-between">
-                    <span className="text-xs font-semibold text-white">{preset.name}</span>
-                    <span className="text-[10px] text-[#7C8798]">{preset.category}</span>
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      data-testid={`preview-text-${preset.id}`}
+                      onClick={() => openEffectPreview(`text:${preset.id}`)}
+                      className="flex min-w-0 flex-1 items-center justify-between text-left"
+                    >
+                      <span className="truncate text-xs font-semibold text-white">{preset.name}</span>
+                      <span className="text-[10px] text-[#7C8798] ml-2">{preset.category}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addTextPresetToTimeline(preset.id)}
+                      title={`Insert ${preset.name} directly`}
+                      aria-label={`Insert ${preset.name}`}
+                      className="rounded border border-[#252C38] bg-[#1A202B] p-1 text-amber-400 hover:bg-amber-500 hover:text-[#0B0D10]"
+                    >
+                      <Plus className="h-3 w-3" />
+                    </button>
                   </div>
-                  <div
-                    className="mt-0.5 w-full truncate rounded bg-[#0B0D10] px-2.5 py-2 text-center text-xs font-bold"
+                  <button
+                    type="button"
+                    onClick={() => openEffectPreview(`text:${preset.id}`)}
+                    className="w-full truncate rounded bg-[#0B0D10] px-2.5 py-2 text-center text-xs font-bold hover:ring-1 hover:ring-amber-500/40"
                     style={{ color: preset.color, fontFamily: preset.fontFamily }}
                   >
                     {preset.sampleText.split('\n')[0]}
-                  </div>
-                </button>
+                  </button>
+                </div>
               ))}
             </div>
           </div>
@@ -816,25 +863,43 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
             <div>
               <h2 className="text-xs font-semibold text-white">Graphic Overlays & Motion Shapes</h2>
               <p className="mt-1 text-[11px] text-[#94A3B8]">
-                Insert animated vector HUDs, viewfinder frames, arrows, and particle layers.
+                Click to preview vector HUDs, frames, and arrows live, or press + to insert directly.
               </p>
             </div>
             <div className="grid grid-cols-2 gap-2">
               {STICKER_PRESETS.map((st) => (
-                <button
+                <div
                   key={st.id}
-                  type="button"
-                  onClick={() => addStickerPresetToTimeline(st.id)}
-                  className="flex flex-col items-start gap-1.5 rounded border border-[#222834] bg-[#141821] p-2.5 text-left transition-colors hover:border-amber-500/60"
+                  className="flex flex-col gap-1.5 rounded border border-[#222834] bg-[#141821] p-2 transition-colors hover:border-amber-500/60"
                 >
-                  <div
-                    className="flex h-10 w-full items-center justify-center rounded bg-[#0B0D10] text-[10px] font-bold tracking-wider"
+                  <button
+                    type="button"
+                    data-testid={`preview-overlay-${st.id}`}
+                    onClick={() => openEffectPreview(`overlay:${st.id}`)}
+                    className="flex h-10 w-full items-center justify-center rounded bg-[#0B0D10] text-[10px] font-bold tracking-wider hover:ring-1 hover:ring-amber-500/40"
                     style={{ color: st.primaryColor }}
                   >
                     {st.label || st.shape.replace('_', ' ').toUpperCase()}
+                  </button>
+                  <div className="flex items-center justify-between gap-1">
+                    <button
+                      type="button"
+                      onClick={() => openEffectPreview(`overlay:${st.id}`)}
+                      className="truncate text-[11px] font-medium text-[#E2E8F0] hover:text-amber-300 text-left"
+                    >
+                      {st.name}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addStickerPresetToTimeline(st.id)}
+                      title={`Insert ${st.name} directly`}
+                      aria-label={`Insert ${st.name}`}
+                      className="rounded p-0.5 text-amber-400 hover:bg-amber-500 hover:text-[#0B0D10]"
+                    >
+                      <Plus className="h-3 w-3" />
+                    </button>
                   </div>
-                  <span className="truncate text-[11px] font-medium text-[#E2E8F0]">{st.name}</span>
-                </button>
+                </div>
               ))}
             </div>
           </div>
@@ -843,7 +908,10 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
         {activeTab === 'effects' && (
           <div className="flex h-full flex-col">
             <div className="border-b border-[#222834] p-3 space-y-2">
-              <h2 className="text-xs font-semibold text-white">Effects Library</h2>
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-white">Effects Library</h2>
+                <span className="text-[10px] text-[#7C8798]">Click to preview</span>
+              </div>
               <div className="flex flex-wrap gap-1">
                 {(['All', 'Cinematic', 'Motion', 'Stylised', 'Lighting'] as const).map((cat) => (
                   <button
@@ -863,18 +931,38 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
             </div>
             <div className="flex-1 space-y-1.5 overflow-y-auto p-2.5">
               {EFFECT_CATALOG.filter((e) => effectCategory === 'All' || e.category === effectCategory).map((fx) => (
-                <button
+                <div
                   key={fx.type}
-                  type="button"
-                  onClick={() => addEffectToSelectionOrTrack(fx.type)}
-                  className="flex w-full items-center justify-between gap-2 rounded border border-[#222834] bg-[#141821] px-2.5 py-2 text-left transition-colors hover:border-amber-500/60"
+                  className="flex w-full items-center justify-between gap-1.5 rounded border border-[#222834] bg-[#141821] px-2.5 py-2 transition-colors hover:border-amber-500/60"
                 >
-                  <div className="min-w-0">
+                  <button
+                    type="button"
+                    data-testid={`preview-effect-${fx.type}`}
+                    onClick={() => openEffectPreview(`effect:${fx.type}`)}
+                    className="min-w-0 flex-1 text-left"
+                  >
                     <div className="truncate text-xs font-medium text-white">{fx.label}</div>
                     <div className="truncate text-[10px] text-[#7C8798]">{fx.description}</div>
-                  </div>
-                  <Plus className="h-3.5 w-3.5 shrink-0 text-amber-400" />
-                </button>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openEffectPreview(`effect:${fx.type}`)}
+                    title={`Preview ${fx.label}`}
+                    aria-label={`Preview ${fx.label}`}
+                    className="rounded p-1 text-[#94A3B8] hover:bg-[#1E2533] hover:text-amber-300"
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => addEffectToSelectionOrTrack(fx.type)}
+                    title={`Quick apply ${fx.label}`}
+                    aria-label={`Apply ${fx.label}`}
+                    className="rounded p-1 text-amber-400 hover:bg-amber-500 hover:text-[#0B0D10]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               ))}
             </div>
           </div>
@@ -883,7 +971,10 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
         {activeTab === 'transitions' && (
           <div className="flex h-full flex-col">
             <div className="border-b border-[#222834] p-3 space-y-2">
-              <h2 className="text-xs font-semibold text-white">Transitions</h2>
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold text-white">Transitions</h2>
+                <span className="text-[10px] text-[#7C8798]">Click to preview</span>
+              </div>
               <div className="grid grid-cols-2 gap-1 rounded bg-[#141821] p-1">
                 <button
                   type="button"
@@ -910,29 +1001,41 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
             </div>
             <div className="flex-1 space-y-1.5 overflow-y-auto p-2.5">
               {TRANSITION_CATALOG.map((tr) => (
-                <button
+                <div
                   key={tr.type}
-                  type="button"
-                  onClick={() => {
-                    if (!selectedClip) {
-                      showToast('info', 'Add and select a clip on the timeline first.');
-                      return;
-                    }
-                    setClipTransition(selectedClip.id, transitionEdge, {
-                      type: tr.type,
-                      duration: tr.defaultDuration,
-                      intensity: 80,
-                    });
-                    showToast('success', `Applied ${tr.label} (${transitionEdge.toUpperCase()})`);
-                  }}
-                  className="flex w-full items-center justify-between rounded border border-[#222834] bg-[#141821] px-2.5 py-2 text-left hover:border-amber-500/60"
+                  className="flex w-full items-center justify-between gap-1.5 rounded border border-[#222834] bg-[#141821] px-2.5 py-2 hover:border-amber-500/60"
                 >
-                  <div>
+                  <button
+                    type="button"
+                    data-testid={`preview-transition-${tr.type}`}
+                    onClick={() => openEffectPreview(`transition:${tr.type}`)}
+                    className="min-w-0 flex-1 text-left"
+                  >
                     <div className="text-xs font-medium text-white">{tr.label}</div>
-                    <div className="text-[10px] text-[#7C8798]">{tr.description}</div>
-                  </div>
-                  <span className="font-mono text-[10px] text-amber-400 tabular-nums">{tr.defaultDuration}s</span>
-                </button>
+                    <div className="truncate text-[10px] text-[#7C8798]">{tr.description}</div>
+                  </button>
+                  <span className="font-mono text-[10px] text-[#7C8798] tabular-nums">{tr.defaultDuration}s</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!selectedClip) {
+                        showToast('info', 'Add and select a clip on the timeline first.');
+                        return;
+                      }
+                      setClipTransition(selectedClip.id, transitionEdge, {
+                        type: tr.type,
+                        duration: tr.defaultDuration,
+                        intensity: 80,
+                      });
+                      showToast('success', `Applied ${tr.label} (${transitionEdge.toUpperCase()})`);
+                    }}
+                    title={`Quick apply ${tr.label}`}
+                    aria-label={`Apply ${tr.label}`}
+                    className="rounded p-1 text-amber-400 hover:bg-amber-500 hover:text-[#0B0D10]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               ))}
             </div>
           </div>
@@ -941,30 +1044,35 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
         {activeTab === 'filters' && (
           <div className="flex h-full flex-col overflow-y-auto p-3 space-y-2.5">
             <div>
-              <h2 className="text-xs font-semibold text-white">Colour Grading Presets</h2>
+              <h2 className="text-xs font-semibold text-white">Colour Grading & Looks</h2>
               <p className="mt-1 text-[11px] text-[#94A3B8]">
-                Apply curated film looks to the selected clip, then refine in the Inspector.
+                Click any look to preview with live before/after split & sliders before applying.
               </p>
             </div>
+            <button
+              type="button"
+              data-testid="open-color-grading-lab-btn"
+              onClick={() => openEffectPreview('color_adjust:manual_grade')}
+              className="flex w-full items-center justify-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/20"
+            >
+              <Palette className="h-3.5 w-3.5" />
+              <span>Open Colour Grading Lab Preview</span>
+            </button>
             <div className="space-y-2">
               {COLOR_PRESETS.map((preset) => (
-                <button
+                <div
                   key={preset.id}
-                  type="button"
-                  onClick={() => {
-                    if (!selectedClip) {
-                      showToast('info', 'Select a video or image clip on the timeline first.');
-                      return;
-                    }
-                    applyColorPresetToClip(selectedClip.id, preset.id);
-                    showToast('success', `Applied "${preset.name}" colour grade`);
-                  }}
-                  className="flex w-full items-center justify-between rounded border border-[#222834] bg-[#141821] p-2.5 text-left transition-colors hover:border-amber-500/60"
+                  className="flex w-full items-center justify-between gap-2 rounded border border-[#222834] bg-[#141821] p-2.5 transition-colors hover:border-amber-500/60"
                 >
-                  <div>
+                  <button
+                    type="button"
+                    data-testid={`preview-filter-${preset.id}`}
+                    onClick={() => openEffectPreview(`filter:${preset.id}`)}
+                    className="min-w-0 flex-1 text-left"
+                  >
                     <div className="text-xs font-medium text-white">{preset.name}</div>
                     <div className="text-[10px] text-[#7C8798]">{preset.category}</div>
-                  </div>
+                  </button>
                   <div className="flex items-center gap-1">
                     {preset.swatch.map((hex) => (
                       <span
@@ -974,7 +1082,23 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
                       />
                     ))}
                   </div>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!selectedClip) {
+                        showToast('info', 'Select a video or image clip on the timeline first.');
+                        return;
+                      }
+                      applyColorPresetToClip(selectedClip.id, preset.id);
+                      showToast('success', `Applied "${preset.name}" colour grade`);
+                    }}
+                    title={`Quick apply ${preset.name}`}
+                    aria-label={`Apply ${preset.name}`}
+                    className="rounded p-1 text-amber-400 hover:bg-amber-500 hover:text-[#0B0D10]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               ))}
             </div>
           </div>

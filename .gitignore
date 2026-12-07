@@ -5,6 +5,8 @@ dist-server/
 dev-dist/
 coverage/
 src-tauri/target/
+rust-engine/target/
+rust-engine/bindings/wasm/pkg/
 .playwright-cli/
 .aistudio/
 .DS_Store

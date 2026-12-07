@@ -18,6 +18,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { AccountModal } from './components/AccountModal';
 import { LowPerformanceBanner } from './components/LowPerformanceBanner';
 import { CloudBoostWizardModal } from './components/CloudBoostWizardModal';
+import { EffectPreviewPanel } from './components/EffectPreviewPanel';
 import { MobileHybridToolbar, type MobileSheetTarget } from './components/MobileHybridToolbar';
 import { disposeMediaWorker } from './engine/mediaWorkerClient';
 import { proxyMediaManager } from './engine/proxyManager';
@@ -48,6 +49,10 @@ function Workstation() {
   const deviceCapabilities = useEditorStore((s) => s.deviceCapabilities);
   const workloadProfile = useEditorStore((s) => s.workloadProfile);
   const project = useEditorStore((s) => s.project);
+  const activeEffectPreviewId = useEditorStore((s) => s.activeEffectPreviewId);
+  const openEffectPreview = useEditorStore((s) => s.openEffectPreview);
+  const closeEffectPreview = useEditorStore((s) => s.closeEffectPreview);
+  const applyEffectRegistryAction = useEditorStore((s) => s.applyEffectRegistryAction);
   const hydrateCloudBoost = useCloudBoostStore((s) => s.hydrateCloudBoost);
   const refreshDeviceAssessment = useCloudBoostStore((s) => s.refreshDeviceAssessment);
   const openCloudBoostWizard = useCloudBoostStore((s) => s.openWizard);
@@ -344,6 +349,19 @@ function Workstation() {
       {exportOpen && <ExportModal open={exportOpen} onClose={closeExport} />}
       {settingsOpen && <SettingsModal open={settingsOpen} onClose={closeSettings} />}
       {accountOpen && <AccountModal open={accountOpen} onClose={closeAccount} user={user} />}
+      {activeEffectPreviewId && (
+        <EffectPreviewPanel
+          effectId={activeEffectPreviewId}
+          deviceTier={deviceCapabilities?.deviceTier ?? 'MEDIUM'}
+          isMobile={isMobile}
+          onSelectEffectId={openEffectPreview}
+          onApply={(action, entry) => {
+            applyEffectRegistryAction(action, entry.name);
+            closeEffectPreview();
+          }}
+          onClose={closeEffectPreview}
+        />
+      )}
       <CloudBoostWizardModal />
 
       {/* Offline Mode Indicator */}

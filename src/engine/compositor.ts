@@ -9,13 +9,36 @@ import type {
 } from '../types/project';
 import { evaluateClipAtLocalTime } from './keyframes';
 
+export type CompositorMediaSource =
+  | HTMLVideoElement
+  | HTMLImageElement
+  | HTMLCanvasElement
+  | ImageBitmap;
+
 export interface RenderContextOptions {
   compareBeforeAfter?: boolean;
   compareSplitX?: number; // 0..1
   selectedClipId?: string | null;
   showTransformHandles?: boolean;
-  mediaElements: Map<string, HTMLVideoElement | HTMLImageElement>;
+  bypassColorAndEffects?: boolean;
+  mediaElements: Map<string, CompositorMediaSource>;
   mediaAssets: Map<string, MediaAsset>;
+}
+
+const pixelateScratchMap = new WeakMap<CanvasRenderingContext2D, HTMLCanvasElement>();
+
+function getPixelateScratchCanvas(ctx: CanvasRenderingContext2D, w: number, h: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  let scratch = pixelateScratchMap.get(ctx);
+  if (!scratch) {
+    scratch = document.createElement('canvas');
+    pixelateScratchMap.set(ctx, scratch);
+  }
+  if (scratch.width !== w || scratch.height !== h) {
+    scratch.width = w;
+    scratch.height = h;
+  }
+  return scratch;
 }
 
 const radialGradientCache = new WeakMap<CanvasRenderingContext2D, Map<string, CanvasGradient>>();
@@ -69,9 +92,21 @@ function getTrackLayout(tracks: TimelineTrack[]): {
   return layout;
 }
 
-function buildCssFilterFromColor(color: ColorGrade, exposureOverride: number, saturationOverride: number, extraBlurPx = 0): string {
-  const brightness = Math.max(0.1, 1 + (color.brightness + exposureOverride * 0.85 + color.whites * 0.25 + color.highlights * 0.2) / 100);
-  const contrast = Math.max(0.2, 1 + (color.contrast - color.fade * 0.35 - color.blacks * 0.2) / 100);
+export function buildCssFilterFromColor(
+  color: ColorGrade,
+  exposureOverride: number,
+  saturationOverride: number,
+  extraBlurPx = 0
+): string {
+  const sharpnessContrastBoost = Math.max(0, color.sharpness || 0) * 0.24;
+  const brightness = Math.max(
+    0.1,
+    1 + (color.brightness + exposureOverride * 0.85 + color.whites * 0.25 + color.highlights * 0.2) / 100
+  );
+  const contrast = Math.max(
+    0.2,
+    1 + (color.contrast + sharpnessContrastBoost - color.fade * 0.35 - color.blacks * 0.2) / 100
+  );
   const saturate = Math.max(0, 1 + saturationOverride / 100);
   const sepia = Math.max(0, (color.temperature > 0 ? color.temperature * 0.35 : 0) + color.fade * 0.15) / 100;
   const hue = color.hueShift + color.tint * 0.45 + (color.temperature < 0 ? color.temperature * 0.25 : 0);
@@ -117,7 +152,7 @@ function mapBlendMode(mode: TimelineClip['transform']['blendMode']): GlobalCompo
   }
 }
 
-function computeTransitionEnvelope(clip: TimelineClip, localTime: number) {
+export function computeTransitionEnvelope(clip: TimelineClip, localTime: number) {
   let alpha = 1;
   let offsetX = 0;
   let offsetY = 0;
@@ -208,7 +243,7 @@ function computeTransitionEnvelope(clip: TimelineClip, localTime: number) {
   return { alpha, offsetX, offsetY, scale, rotationDeg, blurPx, flashAlpha, wipeProgress, glitchShift };
 }
 
-function drawVisualEffectsOverlay(
+export function drawVisualEffectsOverlay(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
@@ -372,6 +407,42 @@ function drawVisualEffectsOverlay(
   if (clip.color.fade > 0) {
     ctx.fillStyle = `rgba(28, 32, 42, ${((clip.color.fade / 100) * 0.32).toFixed(2)})`;
     ctx.fillRect(0, 0, w, h);
+  }
+
+  // RGB channel balance & temperature/tint colour-cast pass so scopes & viewport reflect RGB adjustments accurately
+  const rShift = (clip.color.rgbR || 0) + (clip.color.temperature > 0 ? clip.color.temperature * 0.14 : 0);
+  const gShift = (clip.color.rgbG || 0) - (clip.color.tint || 0) * 0.12;
+  const bShift = (clip.color.rgbB || 0) - (clip.color.temperature < 0 ? clip.color.temperature * 0.18 : 0);
+  if (Math.abs(rShift) > 0.5 || Math.abs(gShift) > 0.5 || Math.abs(bShift) > 0.5) {
+    const posR = Math.max(0, rShift);
+    const posG = Math.max(0, gShift);
+    const posB = Math.max(0, bShift);
+    if (posR > 0.5 || posG > 0.5 || posB > 0.5) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'screen';
+      const maxPos = Math.max(posR, posG, posB);
+      const alpha = Math.min(0.45, maxPos / 110);
+      const rr = Math.round((posR / Math.max(1, maxPos)) * 255);
+      const gg = Math.round((posG / Math.max(1, maxPos)) * 255);
+      const bb = Math.round((posB / Math.max(1, maxPos)) * 255);
+      ctx.fillStyle = `rgba(${rr},${gg},${bb},${alpha.toFixed(3)})`;
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+    }
+
+    const negR = Math.max(0, -rShift);
+    const negG = Math.max(0, -gShift);
+    const negB = Math.max(0, -bShift);
+    if (negR > 0.5 || negG > 0.5 || negB > 0.5) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      const rr = Math.round(255 * Math.max(0.55, 1 - negR / 110));
+      const gg = Math.round(255 * Math.max(0.55, 1 - negG / 110));
+      const bb = Math.round(255 * Math.max(0.55, 1 - negB / 110));
+      ctx.fillStyle = `rgb(${rr},${gg},${bb})`;
+      ctx.fillRect(0, 0, w, h);
+      ctx.restore();
+    }
   }
 }
 
@@ -755,8 +826,18 @@ export function renderFrameToCanvas(
       const el = clip.mediaId ? options.mediaElements.get(clip.mediaId) : undefined;
       if (!el) continue;
 
-      const mediaW = el instanceof HTMLVideoElement ? el.videoWidth : el.naturalWidth;
-      const mediaH = el instanceof HTMLVideoElement ? el.videoHeight : el.naturalHeight;
+      const mediaW =
+        typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement
+          ? el.videoWidth
+          : typeof HTMLImageElement !== 'undefined' && el instanceof HTMLImageElement
+            ? el.naturalWidth
+            : el.width;
+      const mediaH =
+        typeof HTMLVideoElement !== 'undefined' && el instanceof HTMLVideoElement
+          ? el.videoHeight
+          : typeof HTMLImageElement !== 'undefined' && el instanceof HTMLImageElement
+            ? el.naturalHeight
+            : el.height;
       if (!mediaW || !mediaH) continue;
 
       const evalState = evaluateClipAtLocalTime(clip, localTime);
@@ -864,10 +945,24 @@ export function renderFrameToCanvas(
         }
 
         if (applyGrade && pixelateScale < 0.95) {
-          ctx.imageSmoothingEnabled = false;
+          const lowW = Math.max(8, Math.round(drawW * pixelateScale));
+          const lowH = Math.max(8, Math.round(drawH * pixelateScale));
+          const scratch = getPixelateScratchCanvas(ctx, lowW, lowH);
+          const sCtx = scratch?.getContext('2d');
+          if (scratch && sCtx) {
+            sCtx.imageSmoothingEnabled = true;
+            sCtx.clearRect(0, 0, lowW, lowH);
+            sCtx.drawImage(el, cropL, cropT, srcW, srcH, 0, 0, lowW, lowH);
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(scratch, 0, 0, lowW, lowH, -drawW / 2, -drawH / 2, drawW, drawH);
+            ctx.imageSmoothingEnabled = true;
+          } else {
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(el, cropL, cropT, srcW, srcH, -drawW / 2, -drawH / 2, drawW, drawH);
+          }
+        } else {
+          ctx.drawImage(el, cropL, cropT, srcW, srcH, -drawW / 2, -drawH / 2, drawW, drawH);
         }
-
-        ctx.drawImage(el, cropL, cropT, srcW, srcH, -drawW / 2, -drawH / 2, drawW, drawH);
         if (filterStr !== 'none') {
           ctx.filter = 'none';
         }
@@ -883,7 +978,9 @@ export function renderFrameToCanvas(
         }
       };
 
-      if (options.compareBeforeAfter) {
+      if (options.bypassColorAndEffects) {
+        drawMediaPass(false);
+      } else if (options.compareBeforeAfter) {
         const splitPx = Math.round(w * (options.compareSplitX ?? 0.5));
         // Left side: Before (ungraded)
         ctx.save();
@@ -927,7 +1024,7 @@ export function renderFrameToCanvas(
   }
 
   // Apply adjustment / FX track overlays
-  if (activeEffectClips) {
+  if (activeEffectClips && !options.bypassColorAndEffects) {
     for (let i = 0; i < activeEffectClips.length; i++) {
       drawVisualEffectsOverlay(ctx, w, h, activeEffectClips[i], playheadTime);
     }

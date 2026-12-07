@@ -61,3 +61,36 @@ jobs:
 
       - name: Secret & bundle leak scan
         run: npm run security:scan
+
+  rust-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (rustfmt, clippy, wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path rust-engine/Cargo.toml --all -- --check
+
+      - name: Check FrameForge Lite Rust workspace compilation
+        run: cargo check --manifest-path rust-engine/Cargo.toml --workspace
+
+      - name: Run FrameForge Lite Rust workspace tests
+        run: cargo test --manifest-path rust-engine/Cargo.toml --workspace
+
+      - name: Run Clippy lints (deny warnings)
+        run: cargo clippy --manifest-path rust-engine/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Verify WebAssembly target compilation (ff-wasm)
+        run: cargo check --manifest-path rust-engine/Cargo.toml --target wasm32-unknown-unknown -p ff-wasm
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@wasm-pack
+
+      - name: Build WebAssembly release package (ff-wasm)
+        run: wasm-pack build rust-engine/bindings/wasm --target web --release --out-dir /tmp/ff-wasm-pkg

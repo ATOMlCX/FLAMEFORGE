@@ -18,7 +18,11 @@ FrameForge Studio is built on permissive open-source software and avoids proprie
 | **TypeScript & tsx** | Static type checking & TypeScript execution | Apache-2.0 / MIT |
 | **@google/genai** | Optional server-side Gemini API SDK (used only when `GEMINI_API_KEY` is configured) | Apache-2.0 |
 | **Firebase JS SDK** | Optional Google Sign-In & Firestore project sync (free Spark tier compatible) | Apache-2.0 |
+| **mp4-muxer** | Lazy-loaded pure TypeScript MP4 container muxer for offline WebCodecs H.264/AAC export | MIT |
 | **Tauri v2** | Lightweight cross-platform desktop application wrapper (`src-tauri/`) | MIT / Apache-2.0 |
+| **Rust `serde` & `serde_json` (`1.0`)** | Zero-bloat project schema serialization in `rust-engine/` | MIT OR Apache-2.0 |
+| **Rust `thiserror` (`2.0`)** | Structured engine error types in `rust-engine/` | MIT OR Apache-2.0 |
+| **Rust `wasm-bindgen` (`0.2`)** | WebAssembly JS bridge in `rust-engine/bindings/wasm` | MIT OR Apache-2.0 |
 | **FFmpeg** *(system binary, optional)* | Server-side media probing, proxy transcoding, and H.264/MP4 rendering | LGPL / GPL (invoked externally via CLI subprocess) |
 
 Full license texts for npm packages are available in `node_modules/<package>/LICENSE` after installation.

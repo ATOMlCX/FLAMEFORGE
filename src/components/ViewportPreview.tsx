@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   Maximize2,
   Move,
   Pause,
@@ -16,6 +17,8 @@ import { computeProjectDuration, computeSpeedRampMultiplier, secondsToTimecode }
 import { evaluateClipAtLocalTime } from '../engine/keyframes';
 import { buildPreviewFrameCacheKey, PreviewFrameCache } from '../engine/frameCache';
 import { computePreviewFrameIntervalMs } from '../engine/mediaCodecSupport';
+import { VideoScopesPanel } from './VideoScopesPanel';
+import type { ScopeSourceMode } from '../engine/videoScopes';
 import {
   getPreviewDimensionsForResolution,
   normalizePreviewQuality,
@@ -31,6 +34,7 @@ export const ViewportPreview: React.FC = React.memo(() => {
   const compareBeforeAfter = useEditorStore((s) => s.compareBeforeAfter);
   const compareSplitX = useEditorStore((s) => s.compareSplitX);
   const showTransformHandles = useEditorStore((s) => s.showTransformHandles);
+  const scopesPanelOpen = useEditorStore((s) => s.scopesPanelOpen);
   const activeProcessingMode = useEditorStore((s) => s.hybridResolution?.activeMode ?? 'local');
   const deviceTier = useEditorStore((s) => s.deviceCapabilities?.deviceTier ?? 'MEDIUM');
   const isMobileDevice = useEditorStore((s) => s.deviceCapabilities?.deviceClass === 'mobile');
@@ -46,10 +50,15 @@ export const ViewportPreview: React.FC = React.memo(() => {
   const setCompareBeforeAfter = useEditorStore((s) => s.setCompareBeforeAfter);
   const setCompareSplitX = useEditorStore((s) => s.setCompareSplitX);
   const setShowTransformHandles = useEditorStore((s) => s.setShowTransformHandles);
+  const setScopesPanelOpen = useEditorStore((s) => s.setScopesPanelOpen);
   const updateClipTransform = useEditorStore((s) => s.updateClipTransform);
   const registerFrameCapture = useEditorStore((s) => s.registerFrameCapture);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const scopeScratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const scopesOpenRef = useRef<boolean>(scopesPanelOpen);
+  scopesOpenRef.current = scopesPanelOpen;
+  const lastScopeBumpMsRef = useRef<number>(0);
   const stageRef = useRef<HTMLDivElement>(null);
   const timecodeElRef = useRef<HTMLDivElement>(null);
   const mediaElementsRef = useRef<Map<string, HTMLVideoElement | HTMLImageElement>>(new Map());
@@ -86,6 +95,7 @@ export const ViewportPreview: React.FC = React.memo(() => {
 
   const [mediaVersion, setMediaVersion] = useState(0);
   const [usingProxyAtPlayhead, setUsingProxyAtPlayhead] = useState(false);
+  const [scopeFrameRevision, setScopeFrameRevision] = useState(0);
 
   const totalDuration = useMemo(
     () =>
@@ -430,6 +440,9 @@ export const ViewportPreview: React.FC = React.memo(() => {
         const ctx = canvas.getContext('2d', { alpha: false });
         if (ctx) {
           ctx.drawImage(cachedFrame, 0, 0, targetW, targetH);
+          if (scopesOpenRef.current) {
+            setScopeFrameRevision((v) => v + 1);
+          }
           return;
         }
       }
@@ -445,6 +458,15 @@ export const ViewportPreview: React.FC = React.memo(() => {
       mediaAssets: curAssetMap,
     });
     const renderDurationMs = performance.now() - renderStartMs;
+
+    // Notify Video Scopes only when open (throttled during playback so 60fps canvas never stalls)
+    if (scopesOpenRef.current) {
+      const nowBump = performance.now();
+      if (!playing || nowBump - lastScopeBumpMsRef.current >= 80) {
+        lastScopeBumpMsRef.current = nowBump;
+        setScopeFrameRevision((v) => v + 1);
+      }
+    }
 
     // Cache paused composited frames asynchronously without blocking interaction
     if (!playing && usedVideoIds.size === 0 && typeof createImageBitmap === 'function') {
@@ -675,6 +697,66 @@ export const ViewportPreview: React.FC = React.memo(() => {
     }
   };
 
+  // Capture downsampled RGBA ImageData for Broadcast Video Scopes (Processed vs Original bypass)
+  const captureScopeFrameData = useCallback(
+    (sourceMode: ScopeSourceMode, maxW: number, maxH: number): ImageData | null => {
+      const mainCanvas = canvasRef.current;
+      if (!mainCanvas || mainCanvas.width === 0 || mainCanvas.height === 0) return null;
+
+      let scratch = scopeScratchCanvasRef.current;
+      if (!scratch) {
+        scratch = document.createElement('canvas');
+        scopeScratchCanvasRef.current = scratch;
+      }
+      const aspect = mainCanvas.width / Math.max(1, mainCanvas.height);
+      let sw = maxW;
+      let sh = Math.round(maxW / aspect);
+      if (sh > maxH) {
+        sh = maxH;
+        sw = Math.round(maxH * aspect);
+      }
+      sw = Math.max(32, sw);
+      sh = Math.max(24, sh);
+
+      if (scratch.width !== sw || scratch.height !== sh) {
+        scratch.width = sw;
+        scratch.height = sh;
+      }
+
+      const sctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!sctx) return null;
+
+      if (sourceMode === 'original') {
+        const deps = renderDepsRef.current;
+        renderFrameToCanvas(scratch, deps.project, useEditorStore.getState().playheadTime, {
+          compareBeforeAfter: false,
+          compareSplitX: 0.5,
+          selectedClipId: null,
+          showTransformHandles: false,
+          bypassColorAndEffects: true,
+          mediaElements: mediaElementsRef.current,
+          mediaAssets: deps.assetMap,
+        });
+      } else {
+        sctx.drawImage(mainCanvas, 0, 0, sw, sh);
+      }
+
+      try {
+        return sctx.getImageData(0, 0, sw, sh);
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  // Trigger an immediate scope measurement the instant the user opens the panel
+  useEffect(() => {
+    if (scopesPanelOpen) {
+      setScopeFrameRevision((v) => v + 1);
+    }
+  }, [scopesPanelOpen]);
+
   const normalizedSetting = normalizePreviewQuality(project.previewQuality);
 
   return (
@@ -760,6 +842,23 @@ export const ViewportPreview: React.FC = React.memo(() => {
 
           <button
             type="button"
+            data-testid="toggle-video-scopes-btn"
+            onClick={() => setScopesPanelOpen(!scopesPanelOpen)}
+            title="Toggle Broadcast Video Scopes (Waveform, RGB Parade, Vectorscope, Histogram)"
+            aria-label="Toggle Video Scopes"
+            aria-pressed={scopesPanelOpen}
+            className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+              scopesPanelOpen
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'text-[#8692A6] hover:bg-[#171C25] hover:text-white'
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Scopes</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleFullscreen}
             aria-label="Toggle fullscreen preview"
             title="Fullscreen preview"
@@ -820,6 +919,17 @@ export const ViewportPreview: React.FC = React.memo(() => {
           )}
         </div>
       </div>
+
+      {/* Professional Broadcast Video Scopes Dock (real-pixel Rec.709 analysis) */}
+      {scopesPanelOpen && (
+        <VideoScopesPanel
+          captureFrameData={captureScopeFrameData}
+          frameRevision={scopeFrameRevision}
+          deviceTier={deviceTier}
+          isMobile={isMobileDevice || (typeof window !== 'undefined' && window.innerWidth < 768)}
+          onClose={() => setScopesPanelOpen(false)}
+        />
+      )}
 
       {/* Transport Controls Bar */}
       <div className="flex h-11 shrink-0 items-center justify-between border-t border-[#1D222D] bg-[#0D1015] px-4">

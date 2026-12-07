@@ -1,0 +1,11 @@
+[package]
+name = "ff-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ff-core.workspace = true
+ff-timeline.workspace = true
+serde.workspace = true

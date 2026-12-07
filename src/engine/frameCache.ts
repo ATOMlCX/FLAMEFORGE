@@ -9,7 +9,7 @@ export interface DisposableFrame {
 }
 
 export class PreviewFrameCache<T extends DisposableFrame = ImageBitmap> {
-  private readonly maxEntries: number;
+  private maxEntries: number;
   private readonly store = new Map<string, T>();
   private hits = 0;
   private misses = 0;
@@ -20,6 +20,27 @@ export class PreviewFrameCache<T extends DisposableFrame = ImageBitmap> {
 
   get size(): number {
     return this.store.size;
+  }
+
+  setMaxEntries(limit: number): number {
+    this.maxEntries = Math.max(2, Math.floor(limit));
+    return this.trimToLimit(this.maxEntries);
+  }
+
+  trimToLimit(limit: number): number {
+    const safeLimit = Math.max(0, Math.floor(limit));
+    let evicted = 0;
+    while (this.store.size > safeLimit) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.store.get(oldestKey);
+      this.store.delete(oldestKey);
+      if (oldest) {
+        this.safeClose(oldest);
+      }
+      evicted += 1;
+    }
+    return evicted;
   }
 
   getStats(): { size: number; maxEntries: number; hits: number; misses: number } {
@@ -53,16 +74,7 @@ export class PreviewFrameCache<T extends DisposableFrame = ImageBitmap> {
       this.store.delete(key);
     }
     this.store.set(key, frame);
-
-    while (this.store.size > this.maxEntries) {
-      const oldestKey = this.store.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldest = this.store.get(oldestKey);
-      this.store.delete(oldestKey);
-      if (oldest) {
-        this.safeClose(oldest);
-      }
-    }
+    this.trimToLimit(this.maxEntries);
   }
 
   clear(): void {

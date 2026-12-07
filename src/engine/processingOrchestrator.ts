@@ -8,7 +8,7 @@ import type {
   ResolvedProcessingMode,
 } from '../types/hybrid';
 import { decideTaskRoute } from './hybridDecision';
-import { renderProjectLocally } from './localRenderEngine';
+import { renderProjectLocally, type LocalExportPipelinePreference } from './localRenderEngine';
 import { buildApiAuthHeaders, resolveApiUrl } from '../platform/platformAdapter';
 import { getFirebaseIdToken } from '../storage/firebase';
 
@@ -268,6 +268,7 @@ export interface ExportExecutionParams {
   capabilities: DeviceCapabilitiesReport;
   quota?: FreeCloudQuotaSnapshot | null;
   explicitTargetOverride?: ResolvedProcessingMode;
+  localPipelineOverride?: LocalExportPipelinePreference;
   cloudBoostTarget?: CloudBoostRemoteTarget;
   retryCount?: number;
   onJobUpdate: (job: OrchestratedJob) => void;
@@ -382,6 +383,8 @@ export class ProcessingOrchestrator {
         settings: params.settings,
         mediaAssets: params.mediaAssets,
         mediaBlobs: params.mediaBlobs,
+        deviceTier: params.capabilities.deviceTier ?? 'MEDIUM',
+        localPipelineOverride: params.localPipelineOverride,
         signal: abortController.signal,
         onProgress: (patch) => emit(patch),
       });
@@ -390,11 +393,27 @@ export class ProcessingOrchestrator {
       emit({
         target: 'local',
         engine: 'browser-local-encoder',
+        exportPipeline: localOut.pipeline,
+        measuredFps: localOut.metrics.avgRenderFps,
+        etaSeconds: 0,
+        exportMetrics: {
+          pipeline: localOut.metrics.pipeline,
+          label: localOut.metrics.label,
+          totalTimeMs: localOut.metrics.totalTimeMs,
+          renderedFrames: localOut.metrics.renderedFrames,
+          avgRenderFps: localOut.metrics.avgRenderFps,
+          encodeSpeedMultiplier: localOut.metrics.encodeSpeedMultiplier,
+          outputBytes: localOut.metrics.outputBytes,
+          peakHeapMB: localOut.metrics.peakHeapMB,
+          codecLabel: localOut.metrics.codecLabel,
+        },
         status: 'completed',
         progress: 100,
         stage: fallbackNotice
           ? 'Completed via Local Fallback (free cloud cap reached · ₹0 cost)'
-          : 'Local render verified and ready (zero cloud usage)',
+          : localOut.pipeline === 'webcodecs-mp4'
+            ? `WebCodecs MP4 render verified (${localOut.metrics.encodeSpeedMultiplier}x realtime · ${(localOut.metrics.totalTimeMs / 1000).toFixed(1)}s)`
+            : `Local MediaRecorder render verified (${(localOut.metrics.totalTimeMs / 1000).toFixed(1)}s)`,
         downloadUrl: localOut.downloadUrl,
         fileName: localOut.fileName,
         fileSizeBytes: localOut.blob.size,
@@ -407,6 +426,7 @@ export class ProcessingOrchestrator {
           fps: localOut.fps,
           duration: localOut.duration,
           videoCodec: localOut.videoCodecLabel,
+          audioCodec: localOut.audioCodecLabel,
           verificationMethod: 'browser-media-verify',
         },
       });

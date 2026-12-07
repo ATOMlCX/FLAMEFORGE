@@ -56,7 +56,10 @@ import {
 import type { CloudBoostTaskCategory } from './src/cloudboost/types';
 import type { AIAutomationMode, ExportSettings, ProjectData } from './src/types/project';
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT =
+  process.env.NODE_ENV === 'production'
+    ? Number(process.env.PORT) || 3000
+    : Number(process.env.DEV_PORT) || 3000;
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', parseTrustProxyConfig(process.env.TRUST_PROXY));

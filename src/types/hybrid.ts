@@ -229,6 +229,20 @@ export interface OrchestratedJob {
     audioCodec?: string;
     verificationMethod: 'ffprobe' | 'browser-media-verify';
   };
+  exportPipeline?: 'webcodecs-mp4' | 'mediarecorder' | 'cloud-ffmpeg';
+  measuredFps?: number;
+  etaSeconds?: number;
+  exportMetrics?: {
+    pipeline: 'webcodecs-mp4' | 'mediarecorder';
+    label: string;
+    totalTimeMs: number;
+    renderedFrames: number;
+    avgRenderFps: number;
+    encodeSpeedMultiplier: number;
+    outputBytes: number;
+    peakHeapMB: number | null;
+    codecLabel: string;
+  };
   notice?: string;
   quotaFallbackTriggered?: boolean;
 }

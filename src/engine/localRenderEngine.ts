@@ -4,15 +4,26 @@ import {
   type MediaAsset,
   type ProjectData,
 } from '../types/project';
-import type { OrchestratedJob } from '../types/hybrid';
+import type { DeviceTier, OrchestratedJob } from '../types/hybrid';
 import { renderFrameToCanvas } from './compositor';
 import { computeProjectDuration, computeSpeedRampMultiplier } from './timebase';
+import {
+  computeExportEtaSeconds,
+  probeWebCodecsExportCapability,
+  renderProjectWithWebCodecs,
+  type ExportBenchmarkComparison,
+  type ExportBenchmarkMetrics,
+} from './webCodecsExport';
+
+export type LocalExportPipelinePreference = 'auto' | 'webcodecs' | 'mediarecorder';
 
 export interface LocalRenderOptions {
   project: ProjectData;
   settings: ExportSettings;
   mediaAssets: MediaAsset[];
   mediaBlobs: Record<string, Blob>;
+  deviceTier?: DeviceTier;
+  localPipelineOverride?: LocalExportPipelinePreference;
   signal: AbortSignal;
   onProgress: (patch: Partial<OrchestratedJob>) => void;
 }
@@ -27,7 +38,18 @@ export interface LocalRenderOutput {
   fps: number;
   duration: number;
   videoCodecLabel: string;
+  audioCodecLabel?: string;
+  pipeline: 'webcodecs-mp4' | 'mediarecorder';
+  metrics: ExportBenchmarkMetrics;
   notice?: string;
+}
+
+function readLocalHeapUsedMB(): number | null {
+  const perf = performance as unknown as { memory?: { usedJSHeapSize?: number } };
+  if (perf.memory && typeof perf.memory.usedJSHeapSize === 'number') {
+    return Number((perf.memory.usedJSHeapSize / (1024 * 1024)).toFixed(1));
+  }
+  return null;
 }
 
 function selectLocalMimeType(settings: ExportSettings): {
@@ -173,12 +195,86 @@ async function verifyLocalVideoBlob(blob: Blob): Promise<{
 }
 
 /**
- * Genuine on-device browser video renderer for capable desktops in LOCAL MODE.
- * Composites every frame via FrameForge's non-destructive Canvas 2D compositor,
- * mixes project audio via Web Audio API, and encodes locally without uploading
- * source footage or invoking cloud FFmpeg workers.
+ * Genuine on-device browser video renderer for LOCAL MODE:
+ * 1) Prefers Offline WebCodecs H.264 + MIT mp4-muxer (faster than real-time, frame-accurate).
+ * 2) Automatically falls back to MediaRecorder when WebCodecs H.264 is unsupported or WebM/VP9 is requested.
  */
 export async function renderProjectLocally(options: LocalRenderOptions): Promise<LocalRenderOutput> {
+  const pref = options.localPipelineOverride ?? 'auto';
+  const baseHeightMap: Record<ExportSettings['resolution'], number> = {
+    '480p': 480,
+    '720p': 720,
+    '1080p': 1080,
+    '1440p': 1440,
+    '4K': 2160,
+  };
+  const dims = getDimensionsForAspectRatio(
+    options.settings.aspectRatio,
+    baseHeightMap[options.settings.resolution] || 720,
+    options.settings.customWidth,
+    options.settings.customHeight
+  );
+  const outW = Math.max(128, Math.round(dims.width / 2) * 2);
+  const outH = Math.max(128, Math.round(dims.height / 2) * 2);
+
+  if (pref !== 'mediarecorder') {
+    const cap = await probeWebCodecsExportCapability(options.settings, outW, outH);
+    if (cap.supported) {
+      try {
+        const wcOut = await renderProjectWithWebCodecs({
+          project: options.project,
+          settings: options.settings,
+          mediaAssets: options.mediaAssets,
+          mediaBlobs: options.mediaBlobs,
+          deviceTier: options.deviceTier,
+          signal: options.signal,
+          onProgress: options.onProgress,
+        });
+        return {
+          blob: wcOut.blob,
+          downloadUrl: wcOut.downloadUrl,
+          fileName: wcOut.fileName,
+          mimeType: wcOut.mimeType,
+          width: wcOut.width,
+          height: wcOut.height,
+          fps: wcOut.fps,
+          duration: wcOut.duration,
+          videoCodecLabel: wcOut.videoCodecLabel,
+          audioCodecLabel: wcOut.audioCodecLabel,
+          pipeline: 'webcodecs-mp4',
+          metrics: wcOut.metrics,
+          notice: wcOut.notice,
+        };
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        if (pref === 'webcodecs') {
+          throw err;
+        }
+        const reason = err instanceof Error ? err.message : 'WebCodecs encoder failed';
+        options.onProgress({
+          status: 'processing',
+          progress: 5,
+          exportPipeline: 'mediarecorder',
+          stage: 'WebCodecs unavailable — falling back to MediaRecorder',
+          notice: `Automatic fallback to MediaRecorder: ${reason}`,
+        });
+      }
+    } else if (pref === 'webcodecs') {
+      throw new Error(cap.reason);
+    }
+  }
+
+  return renderProjectLocallyMediaRecorder(options);
+}
+
+/**
+ * Legacy real-time MediaRecorder fallback renderer (also used for WebM/VP9 and browsers without WebCodecs H.264).
+ */
+export async function renderProjectLocallyMediaRecorder(
+  options: LocalRenderOptions
+): Promise<LocalRenderOutput> {
   const { project, settings, mediaAssets, mediaBlobs, signal, onProgress } = options;
 
   if (signal.aborted) {
@@ -523,6 +619,8 @@ export async function renderProjectLocally(options: LocalRenderOptions): Promise
     const startWallMs = performance.now();
     let lastProgressReportMs = startWallMs;
     let nextFrameDeadlineMs = startWallMs;
+    let renderedLoopFrames = 0;
+    let peakHeapMB = readLocalHeapUsedMB();
 
     while (true) {
       if (signal.aborted) {
@@ -542,16 +640,27 @@ export async function renderProjectLocally(options: LocalRenderOptions): Promise
         compareSplitX: 0.5,
         showTransformHandles: false,
       });
+      renderedLoopFrames += 1;
       const frameRenderMs = performance.now() - frameRenderStart;
 
       const currentFrame = Math.min(totalFrames, Math.max(1, Math.round(tSec * outFps) + 1));
       if (nowMs - lastProgressReportMs >= 200 || elapsedSec >= totalDuration) {
         lastProgressReportMs = nowMs;
+        const elapsedMs = Math.max(1, nowMs - startWallMs);
+        const measuredFps = Number(((renderedLoopFrames * 1000) / elapsedMs).toFixed(1));
+        const etaSeconds = computeExportEtaSeconds(currentFrame, totalFrames, elapsedMs);
+        const heap = readLocalHeapUsedMB();
+        if (heap !== null && (peakHeapMB === null || heap > peakHeapMB)) {
+          peakHeapMB = heap;
+        }
         const pct = Math.min(92, Math.max(8, Math.round(8 + (tSec / totalDuration) * 84)));
         onProgress({
           status: 'processing',
           progress: pct,
-          stage: `Local HW encode: frame ${currentFrame} / ${totalFrames} (${outW}×${outH})`,
+          exportPipeline: 'mediarecorder',
+          measuredFps,
+          etaSeconds: etaSeconds ?? undefined,
+          stage: `MediaRecorder: frame ${currentFrame}/${totalFrames} (${measuredFps} fps${etaSeconds !== null ? ` · ETA ${etaSeconds}s` : ''})`,
         });
       }
 
@@ -598,14 +707,40 @@ export async function renderProjectLocally(options: LocalRenderOptions): Promise
     onProgress({
       status: 'verifying',
       progress: 96,
+      exportPipeline: 'mediarecorder',
       stage: 'Verifying locally encoded video file',
     });
 
     const outputBlob = new Blob(chunks, { type: codecChoice.mimeType });
     const verified = await verifyLocalVideoBlob(outputBlob);
+    const totalTimeMs = Math.max(1, Math.round(performance.now() - startWallMs));
+    const avgRenderFps = Number(((renderedLoopFrames * 1000) / totalTimeMs).toFixed(1));
+    const encodeSpeedMultiplier = Number((totalDuration / (totalTimeMs / 1000)).toFixed(2));
+    const finalHeap = readLocalHeapUsedMB();
+    if (finalHeap !== null && (peakHeapMB === null || finalHeap > peakHeapMB)) {
+      peakHeapMB = finalHeap;
+    }
+
     const safeSlug = (project.name || 'frameforge_local').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
     const fileName = `${safeSlug}_${settings.resolution}_${outFps}fps_local.${codecChoice.ext}`;
     const downloadUrl = URL.createObjectURL(outputBlob);
+
+    const metrics: ExportBenchmarkMetrics = {
+      pipeline: 'mediarecorder',
+      label: 'MediaRecorder (Real-Time Fallback)',
+      supported: true,
+      totalTimeMs,
+      renderedFrames: renderedLoopFrames,
+      avgRenderFps,
+      encodeSpeedMultiplier,
+      outputBytes: outputBlob.size,
+      peakHeapMB,
+      width: verified.width || outW,
+      height: verified.height || outH,
+      targetFps: outFps,
+      durationSec: Number((verified.duration || totalDuration).toFixed(2)),
+      codecLabel: codecChoice.codecLabel,
+    };
 
     return {
       blob: outputBlob,
@@ -617,12 +752,137 @@ export async function renderProjectLocally(options: LocalRenderOptions): Promise
       fps: outFps,
       duration: Number((verified.duration || totalDuration).toFixed(2)),
       videoCodecLabel: codecChoice.codecLabel,
+      pipeline: 'mediarecorder',
+      metrics,
       notice: codecChoice.notice,
     };
   } finally {
     signal.removeEventListener('abort', onAbort);
     cleanupResources();
   }
+}
+
+/**
+ * Genuine side-by-side local export benchmark comparing WebCodecs offline MP4
+ * against the existing MediaRecorder path on the exact same project & settings.
+ * Returns only real measured hardware timings — never synthetic estimates.
+ */
+export async function runExportBenchmark(params: {
+  project: ProjectData;
+  settings: ExportSettings;
+  mediaAssets: MediaAsset[];
+  mediaBlobs: Record<string, Blob>;
+  deviceTier: DeviceTier;
+  deviceSummary: string;
+  signal: AbortSignal;
+  onStatus?: (message: string) => void;
+}): Promise<ExportBenchmarkComparison> {
+  const { project, settings, mediaAssets, mediaBlobs, deviceTier, deviceSummary, signal, onStatus } = params;
+  const durationSec = Number(
+    Math.max(
+      1,
+      Math.min(
+        600,
+        computeProjectDuration(
+          project.clips,
+          project.captions.map((c) => c.endTime)
+        )
+      )
+    ).toFixed(2)
+  );
+
+  let webCodecsMetrics: ExportBenchmarkMetrics;
+  onStatus?.('Running WebCodecs offline MP4 benchmark...');
+  try {
+    const wcRes = await renderProjectWithWebCodecs({
+      project,
+      settings,
+      mediaAssets,
+      mediaBlobs,
+      deviceTier,
+      signal,
+      onProgress: (p) => {
+        if (p.stage) onStatus?.(`WebCodecs: ${p.stage}`);
+      },
+    });
+    URL.revokeObjectURL(wcRes.downloadUrl);
+    webCodecsMetrics = wcRes.metrics;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    webCodecsMetrics = {
+      pipeline: 'webcodecs-mp4',
+      label: 'WebCodecs + mp4-muxer (Offline)',
+      supported: false,
+      totalTimeMs: 0,
+      renderedFrames: 0,
+      avgRenderFps: 0,
+      encodeSpeedMultiplier: 0,
+      outputBytes: 0,
+      peakHeapMB: readLocalHeapUsedMB(),
+      width: 0,
+      height: 0,
+      targetFps: settings.fps,
+      durationSec,
+      codecLabel: 'Unavailable',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  let mediaRecorderMetrics: ExportBenchmarkMetrics;
+  onStatus?.('Running MediaRecorder baseline benchmark...');
+  try {
+    const mrRes = await renderProjectLocallyMediaRecorder({
+      project,
+      settings,
+      mediaAssets,
+      mediaBlobs,
+      deviceTier,
+      signal,
+      onProgress: (p) => {
+        if (p.stage) onStatus?.(`MediaRecorder: ${p.stage}`);
+      },
+    });
+    URL.revokeObjectURL(mrRes.downloadUrl);
+    mediaRecorderMetrics = mrRes.metrics;
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    mediaRecorderMetrics = {
+      pipeline: 'mediarecorder',
+      label: 'MediaRecorder (Real-Time Fallback)',
+      supported: false,
+      totalTimeMs: 0,
+      renderedFrames: 0,
+      avgRenderFps: 0,
+      encodeSpeedMultiplier: 0,
+      outputBytes: 0,
+      peakHeapMB: readLocalHeapUsedMB(),
+      width: 0,
+      height: 0,
+      targetFps: settings.fps,
+      durationSec,
+      codecLabel: 'Unavailable',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  const speedupRatio =
+    webCodecsMetrics.supported &&
+    mediaRecorderMetrics.supported &&
+    webCodecsMetrics.totalTimeMs > 0
+      ? Number((mediaRecorderMetrics.totalTimeMs / webCodecsMetrics.totalTimeMs).toFixed(2))
+      : null;
+
+  return {
+    ranAt: Date.now(),
+    deviceSummary,
+    deviceTier,
+    resolution: settings.resolution,
+    fps: settings.fps,
+    durationSec,
+    webCodecs: webCodecsMetrics,
+    mediaRecorder: mediaRecorderMetrics,
+    speedupRatio,
+  };
 }
 
 async function seekLocalVideoElementsAtTime(

@@ -1,0 +1,10 @@
+[package]
+name = "ff-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ff-core.workspace = true
+serde.workspace = true

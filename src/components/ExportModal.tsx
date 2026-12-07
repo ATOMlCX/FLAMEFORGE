@@ -6,6 +6,7 @@ import {
   Cpu,
   Download,
   Film,
+  Gauge,
   Loader2,
   RotateCcw,
   UploadCloud,
@@ -18,6 +19,8 @@ import { cloudBoostCredentialManager } from '../cloudboost/credentialManager';
 import { canUploadToProvider } from '../cloudboost/providerManager';
 import { evaluateProjectWorkload, resolveHybridProcessingMode } from '../engine/hybridDecision';
 import { processingOrchestrator, type RunningJobHandle } from '../engine/processingOrchestrator';
+import { runExportBenchmark, type LocalExportPipelinePreference } from '../engine/localRenderEngine';
+import type { ExportBenchmarkComparison } from '../engine/webCodecsExport';
 import type { AspectRatioKey, ExportSettings } from '../types/project';
 import type { OrchestratedJob, ResolvedProcessingMode } from '../types/hybrid';
 
@@ -61,10 +64,15 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
   });
 
   const [exportEngineOverride, setExportEngineOverride] = useState<'auto' | ResolvedProcessingMode>('auto');
+  const [localPipelineOverride, setLocalPipelineOverride] = useState<LocalExportPipelinePreference>('auto');
   const [job, setJob] = useState<OrchestratedJob | null>(null);
   const [explicitUploadApproved, setExplicitUploadApproved] = useState(false);
   const [rememberUploadForSession, setRememberUploadForSession] = useState(false);
+  const [benchmarkRunning, setBenchmarkRunning] = useState(false);
+  const [benchmarkStatus, setBenchmarkStatus] = useState('');
+  const [benchmarkResult, setBenchmarkResult] = useState<ExportBenchmarkComparison | null>(null);
   const activeHandleRef = useRef<RunningJobHandle | null>(null);
+  const benchmarkAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -195,6 +203,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
       capabilities: deviceCapabilities,
       quota: cloudQuota,
       explicitTargetOverride: targetOverride,
+      localPipelineOverride,
       cloudBoostTarget,
       retryCount,
       onJobUpdate: (nextJob) => setJob(nextJob),
@@ -223,7 +232,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
           finalJob.quotaFallbackTriggered
             ? 'Free cloud cap reached — completed via Local Device Fallback (₹0 cost)'
             : finalJob.target === 'local'
-              ? 'Local export verified and ready to download'
+              ? finalJob.exportPipeline === 'webcodecs-mp4'
+                ? 'WebCodecs MP4 export verified and ready to download'
+                : 'Local export verified and ready to download'
               : 'Limited-Free-Cloud FFmpeg export verified with ffprobe'
         );
       }
@@ -233,6 +244,37 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
   const handleCancelRender = async () => {
     if (activeHandleRef.current) {
       await activeHandleRef.current.cancel();
+    }
+  };
+
+  const handleRunBenchmark = async () => {
+    if (benchmarkRunning || isRendering) return;
+    const ctrl = new AbortController();
+    benchmarkAbortRef.current = ctrl;
+    setBenchmarkRunning(true);
+    setBenchmarkStatus('Initializing side-by-side export benchmark...');
+    setBenchmarkResult(null);
+    try {
+      const result = await runExportBenchmark({
+        project,
+        settings,
+        mediaAssets,
+        mediaBlobs,
+        deviceTier: deviceCapabilities?.deviceTier ?? 'MEDIUM',
+        deviceSummary: deviceCapabilities?.userAgentSummary || navigator.userAgent,
+        signal: ctrl.signal,
+        onStatus: setBenchmarkStatus,
+      });
+      setBenchmarkResult(result);
+      setBenchmarkStatus('Benchmark complete.');
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        showToast('error', err instanceof Error ? err.message : 'Export benchmark failed.');
+      }
+      setBenchmarkStatus('');
+    } finally {
+      setBenchmarkRunning(false);
+      benchmarkAbortRef.current = null;
     }
   };
 
@@ -322,6 +364,35 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
                 <p className="text-[10px] text-[#7C8798]">
                   Final export always uses original full-resolution source media (never cached editing proxies).
                 </p>
+              </div>
+            )}
+
+            {activeTarget === 'local' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E2430] pt-2 text-[11px]">
+                <span className="text-[#94A3B8]">Local Encoder Pipeline</span>
+                <div className="flex items-center rounded border border-[#222834] bg-[#141923] p-0.5 text-[10px]">
+                  {(
+                    [
+                      { id: 'auto', label: 'Auto (WebCodecs MP4)' },
+                      { id: 'webcodecs', label: 'WebCodecs' },
+                      { id: 'mediarecorder', label: 'MediaRecorder' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      disabled={isRendering || benchmarkRunning}
+                      onClick={() => setLocalPipelineOverride(opt.id)}
+                      className={`rounded px-2 py-0.5 font-medium transition-colors ${
+                        localPipelineOverride === opt.id
+                          ? 'bg-emerald-500/20 text-emerald-300'
+                          : 'text-[#94A3B8] hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
 
@@ -619,6 +690,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
                 </div>
               )}
 
+              {job.status === 'processing' && (job.measuredFps !== undefined || job.etaSeconds !== undefined) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#94A3B8] tabular-nums">
+                  <span>
+                    Pipeline:{' '}
+                    <strong className="text-zinc-200">
+                      {job.exportPipeline === 'webcodecs-mp4'
+                        ? 'WebCodecs + mp4-muxer (Offline)'
+                        : job.exportPipeline === 'mediarecorder'
+                          ? 'MediaRecorder (Fallback)'
+                          : 'Cloud FFmpeg'}
+                    </strong>
+                  </span>
+                  <span>
+                    {job.measuredFps !== undefined ? `${job.measuredFps} fps` : ''}
+                    {job.etaSeconds !== undefined ? ` · ETA ${job.etaSeconds}s` : ''}
+                  </span>
+                </div>
+              )}
+
               {job.status === 'completed' && job.verifiedMeta && (
                 <div className="space-y-2 rounded border border-emerald-500/30 bg-emerald-500/10 p-3">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-300">
@@ -626,7 +716,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
                     <span>
                       {job.verifiedMeta.verificationMethod === 'ffprobe'
                         ? 'Cloud Export Verified with ffprobe'
-                        : 'Local Export Verified on Device'}
+                        : job.exportPipeline === 'webcodecs-mp4'
+                          ? 'Offline WebCodecs MP4 Export Verified'
+                          : 'Local Export Verified on Device'}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-[#CBD5E1] tabular-nums">
@@ -646,6 +738,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
                       </>
                     )}
                   </div>
+                  {job.exportMetrics && (
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-[10px] text-emerald-200/85 tabular-nums">
+                      <span>Time: {(job.exportMetrics.totalTimeMs / 1000).toFixed(2)}s</span>
+                      <span>Avg: {job.exportMetrics.avgRenderFps} fps</span>
+                      <span>Speed: {job.exportMetrics.encodeSpeedMultiplier}× realtime</span>
+                      {job.exportMetrics.peakHeapMB !== null && (
+                        <span>Peak Heap: {job.exportMetrics.peakHeapMB} MB</span>
+                      )}
+                    </div>
+                  )}
                   {job.downloadUrl && (
                     <a
                       href={job.downloadUrl}
@@ -660,6 +762,85 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
               )}
             </div>
           )}
+
+          {/* Genuine Side-by-Side Export Benchmark (WebCodecs Offline MP4 vs MediaRecorder) */}
+          <div className="rounded-md border border-[#222834] bg-[#0D1016] p-3 space-y-2.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Gauge className="h-3.5 w-3.5 text-amber-400" />
+                <span className="font-semibold text-white">Local Export Benchmark</span>
+                <span className="text-[10px] text-[#7C8798]">(Measured on this device)</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {benchmarkRunning ? (
+                  <button
+                    type="button"
+                    onClick={() => benchmarkAbortRef.current?.abort()}
+                    className="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-300 hover:bg-red-500/20"
+                  >
+                    Stop Benchmark
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="run-export-benchmark-btn"
+                    disabled={isRendering}
+                    onClick={() => void handleRunBenchmark()}
+                    className="rounded border border-[#2B3342] bg-[#161B25] px-2.5 py-1 text-[11px] font-medium text-amber-300 hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-50"
+                  >
+                    Compare WebCodecs vs MediaRecorder
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {benchmarkRunning && (
+              <div className="flex items-center gap-2 text-[11px] text-[#94A3B8]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400 shrink-0" />
+                <span className="truncate">{benchmarkStatus}</span>
+              </div>
+            )}
+
+            {benchmarkResult && (
+              <div data-testid="export-benchmark-results" className="space-y-2 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono tabular-nums">
+                  {[benchmarkResult.webCodecs, benchmarkResult.mediaRecorder].map((m) => (
+                    <div
+                      key={m.pipeline}
+                      className="rounded border border-[#1E2430] bg-[#121620] p-2.5 space-y-1"
+                    >
+                      <div className="font-sans text-[11px] font-semibold text-white">{m.label}</div>
+                      {m.supported ? (
+                        <>
+                          <div className="text-emerald-300">
+                            {(m.totalTimeMs / 1000).toFixed(2)}s · {m.avgRenderFps} fps ({m.encodeSpeedMultiplier}×)
+                          </div>
+                          <div className="text-[10px] text-[#94A3B8]">
+                            {m.renderedFrames} frames · {(m.outputBytes / 1024).toFixed(0)} KB · {m.codecLabel}
+                          </div>
+                          {m.peakHeapMB !== null && (
+                            <div className="text-[10px] text-[#7C8798]">Peak JS Heap: {m.peakHeapMB} MB</div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="font-sans text-[10px] text-amber-300">{m.error || 'Not supported'}</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#94A3B8]">
+                  <span>
+                    Project: {benchmarkResult.resolution} @ {benchmarkResult.fps}fps · {benchmarkResult.durationSec}s · Tier {benchmarkResult.deviceTier}
+                  </span>
+                  {benchmarkResult.speedupRatio !== null && (
+                    <span className="font-mono font-semibold text-emerald-300 tabular-nums">
+                      WebCodecs Speedup: {benchmarkResult.speedupRatio}× vs MediaRecorder
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-[#222834] px-5 py-3">

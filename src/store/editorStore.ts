@@ -48,6 +48,7 @@ import { getFirebaseIdToken } from '../storage/firebase';
 import { analyzeAudioBlob } from '../engine/audio';
 import { applyAIEditPlan } from '../engine/aiOperations';
 import { parseSRT } from '../engine/srt';
+import type { EffectApplyAction } from '../engine/effectRegistry';
 import {
   clearProjectProxyBlobs,
   clearRecoverySnapshot,
@@ -101,6 +102,19 @@ import type {
   ProjectWorkloadProfile,
   ProxyAssetStatus,
 } from '../types/hybrid';
+import {
+  type DualEngineBenchmarkSuiteResult,
+  type EngineModePreference,
+  runDualEngineBenchmark,
+} from '../engine/dualEngine';
+import {
+  type ResourceManagerSnapshot,
+  sharedResourceManager,
+} from '../engine/resourceManager';
+import {
+  type RustBridgeStatus,
+  rustEngineBridge,
+} from '../engine/rustBridge';
 
 export type LeftSidebarTab =
   | 'media'
@@ -167,9 +181,27 @@ interface EditorState {
   frameCaptureFn: (() => string | null) | null;
   registerFrameCapture: (fn: (() => string | null) | null) => void;
 
+  // Effect Preview Lab & Broadcast Video Scopes UI state
+  scopesPanelOpen: boolean;
+  setScopesPanelOpen: (open: boolean) => void;
+  activeEffectPreviewId: string | null;
+  openEffectPreview: (effectId: string) => void;
+  closeEffectPreview: () => void;
+  applyEffectRegistryAction: (action: EffectApplyAction, label?: string) => void;
+
+  // Dual-Engine Hybrid Coordinator & Shared Adaptive Resource Manager state
+  engineModePreference: EngineModePreference;
+  rustBridgeStatus: RustBridgeStatus;
+  resourceSnapshot: ResourceManagerSnapshot;
+  lastEngineBenchmark: DualEngineBenchmarkSuiteResult | null;
+  isRunningEngineBenchmark: boolean;
+
   // Hybrid processing, adaptive preview, proxy & free-tier quota controls
   initHybridProcessing: (forceRefresh?: boolean) => Promise<void>;
   setProcessingPreference: (pref: ProcessingPreference) => Promise<void>;
+  setEngineModePreference: (mode: EngineModePreference) => Promise<void>;
+  runLocalEngineBenchmark: () => Promise<DualEngineBenchmarkSuiteResult>;
+  releaseUnusedCaches: () => number;
   setPreviewQualitySetting: (setting: AdaptivePreviewSetting) => void;
   recordPlaybackSample: (sample: PlaybackPerformanceSample) => void;
   reevaluateHybridState: (isOnlineOverride?: boolean) => void;
@@ -649,8 +681,142 @@ export const useEditorStore = create<EditorState>((set, get) => {
     proxyStatuses: {},
     backgroundTasks: [],
     frameCaptureFn: null,
+    scopesPanelOpen: false,
+    activeEffectPreviewId: null,
+    engineModePreference: 'automatic',
+    rustBridgeStatus: rustEngineBridge.getStatus(),
+    resourceSnapshot: sharedResourceManager.getSnapshot(),
+    lastEngineBenchmark: null,
+    isRunningEngineBenchmark: false,
 
     registerFrameCapture: (fn) => set({ frameCaptureFn: fn }),
+    setScopesPanelOpen: (open) => set({ scopesPanelOpen: open }),
+    openEffectPreview: (effectId) => set({ activeEffectPreviewId: effectId }),
+    closeEffectPreview: () => set({ activeEffectPreviewId: null }),
+
+    applyEffectRegistryAction: (action, label) => {
+      const state = get();
+      const targetClip =
+        state.project.clips.find((c) => state.selectedClipIds.includes(c.id)) ??
+        state.project.clips.find((c) => c.kind === 'video' || c.kind === 'image') ??
+        state.project.clips[0] ??
+        null;
+
+      if (action.kind === 'add_effect') {
+        const fxMeta = EFFECT_CATALOG.find((e) => e.type === action.effectType);
+        const fxName = label || fxMeta?.label || action.effectType;
+        if (targetClip && targetClip.kind !== 'audio') {
+          commitProject((p) => ({
+            ...p,
+            clips: p.clips.map((c) => {
+              if (c.id !== targetClip.id) return c;
+              const existing = c.effects.find((e) => e.type === action.effectType);
+              if (existing) {
+                return {
+                  ...c,
+                  effects: c.effects.map((e) =>
+                    e.id === existing.id ? { ...e, enabled: true, intensity: action.intensity } : e
+                  ),
+                };
+              }
+              return {
+                ...c,
+                effects: [
+                  ...c.effects,
+                  {
+                    id: `fx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+                    type: action.effectType,
+                    label: fxName,
+                    intensity: action.intensity,
+                    enabled: true,
+                  },
+                ],
+              };
+            }),
+          }));
+          get().showToast('success', `Applied ${fxName} (${action.intensity}%) to ${targetClip.name}`);
+        } else {
+          // Place an adjustment effect clip on the effect track when no clip is selected
+          get().addEffectToSelectionOrTrack(action.effectType);
+          const latest = get();
+          const newest = latest.project.clips[latest.project.clips.length - 1];
+          if (newest && newest.effects.length > 0) {
+            const firstFx = newest.effects[newest.effects.length - 1];
+            get().updateClipEffect(newest.id, firstFx.id, { intensity: action.intensity });
+          }
+        }
+        return;
+      }
+
+      if (action.kind === 'set_transition') {
+        if (!targetClip) {
+          get().showToast('info', 'Add and select a clip on the timeline to apply a transition.');
+          return;
+        }
+        get().setClipTransition(targetClip.id, action.edge, {
+          type: action.transitionType,
+          duration: action.duration,
+          intensity: action.intensity,
+        });
+        get().showToast(
+          'success',
+          `Applied ${label || action.transitionType} (${action.edge.toUpperCase()} · ${action.duration}s) to ${targetClip.name}`
+        );
+        return;
+      }
+
+      if (action.kind === 'apply_color_grade') {
+        if (!targetClip) {
+          get().showToast('info', 'Add a video or image clip to the timeline before applying colour grading.');
+          return;
+        }
+        if (action.presetId) {
+          get().applyColorPresetToClip(targetClip.id, action.presetId);
+        }
+        if (Object.keys(action.patch).length > 0) {
+          get().updateClipColor(targetClip.id, action.patch);
+        }
+        get().showToast('success', `Applied ${label || 'Colour Grade'} to ${targetClip.name}`);
+        return;
+      }
+
+      if (action.kind === 'add_text') {
+        get().addTextPresetToTimeline(action.presetId);
+        const latest = get();
+        const createdId = latest.selectedClipIds[0];
+        if (createdId && Object.keys(action.textPatch).length > 0) {
+          get().updateClipText(createdId, action.textPatch);
+        }
+        get().showToast('success', `Inserted ${label || 'Text Title'} at playhead`);
+        return;
+      }
+
+      if (action.kind === 'add_sticker') {
+        get().addStickerPresetToTimeline(action.presetId);
+        const latest = get();
+        const createdId = latest.selectedClipIds[0];
+        if (createdId && Object.keys(action.stickerPatch).length > 0) {
+          get().updateClipSticker(createdId, action.stickerPatch);
+        }
+        get().showToast('success', `Inserted ${label || 'Graphic Overlay'} at playhead`);
+        return;
+      }
+
+      if (action.kind === 'update_audio') {
+        const audioTarget =
+          state.project.clips.find(
+            (c) => state.selectedClipIds.includes(c.id) && (c.kind === 'audio' || c.kind === 'video')
+          ) ??
+          state.project.clips.find((c) => c.kind === 'audio' || c.kind === 'video') ??
+          null;
+        if (!audioTarget) {
+          get().showToast('info', 'Add a video or audio clip to the timeline to apply audio effects.');
+          return;
+        }
+        get().updateClipAudio(audioTarget.id, action.audioPatch);
+        get().showToast('success', `Applied ${label || 'Audio Effect'} to ${audioTarget.name}`);
+      }
+    },
 
     setCloudQuota: (quota) => {
       set((state) => {
@@ -728,24 +894,37 @@ export const useEditorStore = create<EditorState>((set, get) => {
     initHybridProcessing: async (forceRefresh = false) => {
       set({ isEvaluatingHardware: true });
       try {
-        const [savedPref, savedPreviewSetting] = await Promise.all([
+        const [savedPref, savedPreviewSetting, savedEngineMode] = await Promise.all([
           loadLocalSetting('processingModePreference'),
           loadLocalSetting('previewQualitySetting'),
+          loadLocalSetting('engineModePreference'),
         ]);
         const preference: ProcessingPreference =
           savedPref === 'local' || savedPref === 'cloud' || savedPref === 'auto'
             ? savedPref
             : get().processingPreference;
+        const engineMode: EngineModePreference =
+          savedEngineMode === 'automatic' || savedEngineMode === 'pro' || savedEngineMode === 'lite'
+            ? savedEngineMode
+            : get().engineModePreference;
 
         const normalizedPreview = normalizePreviewQuality(
           savedPreviewSetting || get().project.previewQuality
         );
         const nextAdaptive = adaptiveController.setSetting(normalizedPreview);
 
-        const [capabilities, quota] = await Promise.all([
+        const [capabilities, quota, rustStatus] = await Promise.all([
           deviceCapabilityManager.inspect(forceRefresh),
           get().fetchCloudQuota(),
+          rustEngineBridge.probe(forceRefresh),
         ]);
+        sharedResourceManager.setLiteMode(engineMode === 'lite');
+        const resourceSnapshot = sharedResourceManager.updateTelemetry({
+          deviceMemoryGBHint: capabilities.deviceMemoryGB,
+          playbackTelemetry: capabilities.playbackTelemetry ?? null,
+          activeClipCount: get().project.clips.length,
+        });
+
         const workload = evaluateProjectWorkload(get().project);
         const isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
         const resolution = resolveHybridProcessingMode(
@@ -758,6 +937,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
         set((s) => ({
           processingPreference: preference,
+          engineModePreference: engineMode,
+          rustBridgeStatus: rustStatus,
+          resourceSnapshot,
           deviceCapabilities: capabilities,
           workloadProfile: workload,
           hybridResolution: resolution,
@@ -768,6 +950,69 @@ export const useEditorStore = create<EditorState>((set, get) => {
       } catch {
         set({ isEvaluatingHardware: false });
       }
+    },
+
+    setEngineModePreference: async (mode) => {
+      await saveLocalSetting('engineModePreference', mode).catch(() => {});
+      const rustStatus = await rustEngineBridge.probe();
+      sharedResourceManager.setLiteMode(mode === 'lite');
+      const caps = get().deviceCapabilities;
+      const resourceSnapshot = sharedResourceManager.updateTelemetry({
+        deviceMemoryGBHint: caps?.deviceMemoryGB ?? null,
+        playbackTelemetry: caps?.playbackTelemetry ?? null,
+        activeClipCount: get().project.clips.length,
+      });
+
+      // Never mutate or strip project content when switching engine modes
+      set({
+        engineModePreference: mode,
+        rustBridgeStatus: rustStatus,
+        resourceSnapshot,
+      });
+
+      if (mode === 'lite') {
+        get().showToast(
+          'info',
+          rustStatus.available && rustStatus.verifiedSelfTest
+            ? `Lite Low-Memory Mode active (tighter RAM caps; ${rustStatus.target} bridge verified, live editing remains TypeScript Pro).`
+            : 'Lite Low-Memory Mode active — Rust unavailable, using TypeScript Pro fallback with tighter cache & concurrency limits.'
+        );
+      } else if (mode === 'pro') {
+        get().showToast('info', 'Pro Mode active — prioritizing FrameForge Pro (TypeScript) capabilities.');
+      } else {
+        get().showToast('info', 'Automatic Dual-Engine Mode active — using TypeScript Pro default with verified Rust bridge fallback.');
+      }
+    },
+
+    runLocalEngineBenchmark: async () => {
+      set({ isRunningEngineBenchmark: true });
+      try {
+        const result = await runDualEngineBenchmark(get().project);
+        const rustStatus = rustEngineBridge.getStatus();
+        const resourceSnapshot = sharedResourceManager.updateTelemetry({
+          deviceMemoryGBHint: get().deviceCapabilities?.deviceMemoryGB ?? null,
+          playbackTelemetry: get().deviceCapabilities?.playbackTelemetry ?? null,
+          activeClipCount: get().project.clips.length,
+        });
+        set({
+          lastEngineBenchmark: result,
+          rustBridgeStatus: rustStatus,
+          resourceSnapshot,
+          isRunningEngineBenchmark: false,
+        });
+        return result;
+      } catch (err) {
+        set({ isRunningEngineBenchmark: false });
+        throw err;
+      }
+    },
+
+    releaseUnusedCaches: () => {
+      const evicted = sharedResourceManager.releaseAllCaches();
+      const resourceSnapshot = sharedResourceManager.getSnapshot();
+      set({ resourceSnapshot });
+      get().showToast('info', `Released ${evicted} cached preview frame(s) from memory.`);
+      return evicted;
     },
 
     setProcessingPreference: async (pref) => {
@@ -808,6 +1053,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const prevAdaptive = get().adaptivePreview;
       const nextAdaptive = adaptiveController.recordSample(sample);
       const updatedCaps = deviceCapabilityManager.recordPlaybackSample(sample);
+      const resourceSnapshot = sharedResourceManager.updateTelemetry({
+        deviceMemoryGBHint: updatedCaps?.deviceMemoryGB ?? get().deviceCapabilities?.deviceMemoryGB ?? null,
+        playbackTelemetry: updatedCaps?.playbackTelemetry ?? null,
+        activeClipCount: get().project.clips.length,
+      });
 
       const resolutionChanged = nextAdaptive.activeResolution !== prevAdaptive.activeResolution;
       const tierChanged = Boolean(
@@ -830,9 +1080,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
           adaptivePreview: nextAdaptive,
           deviceCapabilities: updatedCaps,
           hybridResolution: nextResolution,
+          resourceSnapshot,
         });
       } else {
-        set({ adaptivePreview: nextAdaptive });
+        set({ adaptivePreview: nextAdaptive, resourceSnapshot });
       }
 
       if (resolutionChanged) {

@@ -20,9 +20,50 @@ import {
 import { useEditorStore } from '../store/editorStore';
 import { usePWAInstall } from '../hooks/usePWA';
 import { classifyDeviceTier } from '../engine/hybridDecision';
+import {
+  buildRoutingMatrix,
+  enginePerformanceMonitor,
+  type EngineModePreference,
+  type HybridWorkloadKind,
+} from '../engine/dualEngine';
+import { checkProjectEffectCompatibility } from '../engine/effectRegistry';
 import { normalizePreviewQuality, type AspectRatioKey } from '../types/project';
 import type { AdaptivePreviewSetting, ProcessingPreference } from '../types/hybrid';
 import { PrivacyCloudBoostPanel } from './PrivacyCloudBoostPanel';
+
+const ENGINE_MODE_OPTIONS: Array<{
+  id: EngineModePreference;
+  label: string;
+  subtitle: string;
+}> = [
+  {
+    id: 'automatic',
+    label: 'Automatic',
+    subtitle: 'Default · Best verified engine per workload',
+  },
+  {
+    id: 'pro',
+    label: 'Pro (TS)',
+    subtitle: 'Maximum TypeScript capabilities',
+  },
+  {
+    id: 'lite',
+    label: 'Lite (Low-Memory)',
+    subtitle: 'Tighter RAM/cache caps; uses Rust bridge only if verified',
+  },
+];
+
+const WORKLOAD_LABELS: Record<HybridWorkloadKind, string> = {
+  ui_interaction: 'UI & Controls',
+  timeline_math: 'Timeline Math',
+  keyframe_eval: 'Keyframe Eval',
+  preview_compositing: 'Preview Compositor',
+  effect_processing: 'Effects Pipeline',
+  video_scopes: 'Video Scopes',
+  browser_media_api: 'Media APIs',
+  audio_processing: 'Audio DSP',
+  export_pipeline: 'Video Export',
+};
 
 interface SettingsModalProps {
   open: boolean;
@@ -91,6 +132,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const adaptivePreview = useEditorStore((s) => s.adaptivePreview);
   const proxyStatuses = useEditorStore((s) => s.proxyStatuses);
   const backgroundTasks = useEditorStore((s) => s.backgroundTasks);
+  const engineModePreference = useEditorStore((s) => s.engineModePreference);
+  const setEngineModePreference = useEditorStore((s) => s.setEngineModePreference);
+  const rustBridgeStatus = useEditorStore((s) => s.rustBridgeStatus);
+  const resourceSnapshot = useEditorStore((s) => s.resourceSnapshot);
+  const lastEngineBenchmark = useEditorStore((s) => s.lastEngineBenchmark);
+  const isRunningEngineBenchmark = useEditorStore((s) => s.isRunningEngineBenchmark);
+  const runLocalEngineBenchmark = useEditorStore((s) => s.runLocalEngineBenchmark);
+  const releaseUnusedCaches = useEditorStore((s) => s.releaseUnusedCaches);
 
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [activeTab, setActiveTab] = useState<'processing' | 'privacy_cloudboost'>(initialTab);
@@ -125,6 +174,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       : deviceTier === 'MEDIUM'
         ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
         : 'border-rose-500/40 bg-rose-500/15 text-rose-300';
+
+  const routingMatrix = buildRoutingMatrix({
+    preference: engineModePreference,
+    rustStatus: rustBridgeStatus,
+    capabilities: deviceCapabilities,
+    memoryPressure: resourceSnapshot.assessment.level,
+    clipCount: project.clips.length,
+    measuredMetrics: enginePerformanceMonitor.getRecords(),
+  });
+  const effectCompatReport = checkProjectEffectCompatibility(
+    project,
+    rustBridgeStatus.available && rustBridgeStatus.target ? rustBridgeStatus.target : 'ts-pro'
+  );
 
   return (
     <div
@@ -245,6 +307,184 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   : 'Auto when needed'}
               </div>
             </div>
+          </section>
+
+          {/* Dual-Engine Architecture & Shared Adaptive Resource Control */}
+          <section
+            data-testid="dual-engine-settings-section"
+            className="space-y-3 rounded-md border border-[#252C38] bg-[#0D1016] p-3.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-white">Dual-Engine Mode (Pro TS + Lite Rust)</h3>
+                <p className="mt-0.5 text-[11px] text-[#8692A6]">
+                  TypeScript Pro handles advanced capabilities. Rust Lite activates only where verified on this platform.
+                </p>
+              </div>
+              <span
+                data-testid="rust-bridge-status-badge"
+                className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold ${
+                  rustBridgeStatus.available && rustBridgeStatus.verifiedSelfTest
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : engineModePreference === 'lite'
+                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                      : 'border-[#2E3748] bg-[#141A24] text-[#94A3B8]'
+                }`}
+              >
+                {rustBridgeStatus.available && rustBridgeStatus.verifiedSelfTest
+                  ? rustBridgeStatus.executedRustOps > 0
+                    ? `Rust Executed (${rustBridgeStatus.target}: ${rustBridgeStatus.executedRustOps} ops)`
+                    : `Bridge Verified (${rustBridgeStatus.target}) · Live: TS Pro`
+                  : engineModePreference === 'lite'
+                    ? 'TS Pro Fallback (Rust Unavailable)'
+                    : 'TS Pro Only (Rust Unavailable)'}
+              </span>
+            </div>
+
+            <div
+              className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+              role="radiogroup"
+              aria-label="Dual engine mode preference"
+            >
+              {ENGINE_MODE_OPTIONS.map((opt) => {
+                const selected = engineModePreference === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    data-testid={`engine-mode-${opt.id}`}
+                    onClick={() => void setEngineModePreference(opt.id)}
+                    className={`flex min-h-[52px] flex-col items-start justify-center gap-0.5 rounded border px-3 py-2 text-left transition-colors ${
+                      selected
+                        ? 'border-amber-500 bg-amber-500/10 text-white'
+                        : 'border-[#222834] bg-[#131822] text-[#94A3B8] hover:border-[#343F52] hover:text-white'
+                    }`}
+                  >
+                    <span className="font-semibold text-xs">{opt.label}</span>
+                    <span className="text-[10px] leading-snug text-[#7C8798]">{opt.subtitle}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="rounded border border-[#1E2430] bg-[#111620] px-2.5 py-2 text-[10px] text-[#94A3B8]">
+              <div className="font-medium text-[#CBD5E1]">{rustBridgeStatus.reason}</div>
+              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[#7C8798]">
+                <span>Effects preserved non-destructively: {effectCompatReport.totalEffects} checked</span>
+                <span>·</span>
+                <span>
+                  Pressure:{' '}
+                  <strong className="font-mono uppercase text-[#E2E8F0]">
+                    {resourceSnapshot.assessment.level}
+                  </strong>
+                </span>
+                <span>·</span>
+                <span>
+                  Frame Cache Cap: <strong className="font-mono text-[#E2E8F0]">{resourceSnapshot.budget.maxFrameCacheEntries}</strong>
+                </span>
+                <span>·</span>
+                <span>
+                  Max Tasks: <strong className="font-mono text-[#E2E8F0]">{resourceSnapshot.budget.maxConcurrentTasks}</strong>
+                </span>
+              </div>
+            </div>
+
+            {/* Compact Workload Routing Breakdown (All 9 Workloads) */}
+            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3" data-testid="dual-engine-routing-grid">
+              {routingMatrix.map((row) => (
+                <div
+                  key={row.workload}
+                  className="flex items-center justify-between gap-1.5 rounded border border-[#1E2430] bg-[#0B0E14] px-2 py-1 text-[10px]"
+                  title={row.reason}
+                >
+                  <span className="truncate text-[#94A3B8]">{WORKLOAD_LABELS[row.workload]}</span>
+                  <span
+                    className={`shrink-0 font-mono text-[9px] font-semibold ${
+                      row.selectedEngine === 'ts-pro' ? 'text-amber-300' : 'text-emerald-300'
+                    }`}
+                  >
+                    {row.selectedEngine === 'ts-pro'
+                      ? row.usedFallbackBecauseUnavailable
+                        ? 'TS Fallback'
+                        : 'TS Pro'
+                      : row.selectedEngine === 'rust-native'
+                        ? 'Rust Bridge'
+                        : 'WASM Bridge'}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            {/* Adaptive Resource Controls & Local Engine Benchmark */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E2430] pt-2.5">
+              <div className="text-[10px] text-[#7C8798]">
+                Local-only benchmark &amp; cache controls (never uploads project or media).
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="release-caches-btn"
+                  onClick={() => releaseUnusedCaches()}
+                  className="rounded border border-[#2B3342] px-2 py-1 text-[10px] font-medium text-[#CBD5E1] hover:border-amber-500/50 hover:text-white"
+                >
+                  Release Caches ({resourceSnapshot.cachedFrameEntries})
+                </button>
+                <button
+                  type="button"
+                  data-testid="run-engine-benchmark-btn"
+                  disabled={isRunningEngineBenchmark}
+                  onClick={() => void runLocalEngineBenchmark()}
+                  className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[10px] font-semibold text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                >
+                  {isRunningEngineBenchmark ? 'Benchmarking...' : 'Run Engine Benchmark'}
+                </button>
+              </div>
+            </div>
+
+            {lastEngineBenchmark && (
+              <div
+                data-testid="engine-benchmark-results"
+                className="space-y-1.5 rounded border border-[#222834] bg-[#0B0E14] p-2.5 font-mono text-[10px]"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1 text-[#CBD5E1]">
+                  <span>Measured Local Engine Benchmark</span>
+                  <span className="text-[9px] text-[#7C8798]">{lastEngineBenchmark.hardwareSummary}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div>
+                    <div className="text-[9px] text-[#64748B]">Timeline ({lastEngineBenchmark.measurements.timelineOpsCount} ops)</div>
+                    <div className="text-amber-300">TS: {lastEngineBenchmark.measurements.timelineOpsTsMs}ms</div>
+                    {lastEngineBenchmark.measurements.timelineOpsRustMs !== null && (
+                      <div className="text-emerald-300">Rust: {lastEngineBenchmark.measurements.timelineOpsRustMs}ms</div>
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#64748B]">Keyframes ({lastEngineBenchmark.measurements.keyframeSamples})</div>
+                    <div className="text-amber-300">TS: {lastEngineBenchmark.measurements.keyframeEvalTsMs}ms</div>
+                    {lastEngineBenchmark.measurements.keyframeEvalRustMs !== null && (
+                      <div className="text-emerald-300">Rust (40 ops): {lastEngineBenchmark.measurements.keyframeEvalRustMs}ms</div>
+                    )}
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#64748B]">Rec.709 Scopes</div>
+                    <div className="text-sky-300">{lastEngineBenchmark.measurements.scopeRec709TsMs}ms / frame</div>
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#64748B]">Cache Eviction</div>
+                    <div className="text-emerald-300">
+                      {lastEngineBenchmark.measurements.cacheEvictionMs}ms ({lastEngineBenchmark.measurements.evictedEntries} freed)
+                    </div>
+                  </div>
+                </div>
+                {lastEngineBenchmark.notes.map((note, idx) => (
+                  <div key={idx} className="font-sans text-[10px] text-[#7C8798]">
+                    {note}
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
 
           {/* Processing Settings Section */}
