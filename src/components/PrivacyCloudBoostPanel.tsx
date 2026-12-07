@@ -136,6 +136,12 @@ export const PrivacyCloudBoostPanel: React.FC<PrivacyCloudBoostPanelProps> = ({
                 <div className="mt-1 text-[11px] text-[#CBD5E1]">
                   Status: {providerHealth?.status || 'connected'}
                   {providerHealth?.latencyMs ? ` · ${providerHealth.latencyMs} ms` : ''}
+                  {connectedProvider.billingCategory ? ` · Billing Cat ${connectedProvider.billingCategory}` : ''}
+                  {connectedProvider.isPaidOptIn
+                    ? connectedProvider.explicitPaidApproval
+                      ? ' · Paid resource explicitly approved'
+                      : ' · Paid resource blocked (approval required)'
+                    : ' · User-owned / no provider compute charges'}
                   {providerHealth?.quota?.summary ? ` · ${providerHealth.quota.summary}` : ''}
                 </div>
               </div>

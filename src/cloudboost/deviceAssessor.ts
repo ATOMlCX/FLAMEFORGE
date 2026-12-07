@@ -151,7 +151,8 @@ export function assessDeviceForCloudBoost(input: {
     caps.hardwareConcurrency === null &&
     caps.deviceMemoryGB === null &&
     !caps.gpu.renderer &&
-    caps.benchmark.canvasFrameMs === 0;
+    !caps.gpu.webgpuAvailable &&
+    (caps.gpu.accelerationState === 'hardware_acceleration_unknown' || caps.benchmark.canvasFrameMs === 0);
 
   let label: CloudBoostDevicePerformanceLabel;
   if (lacksCoreSignals) {

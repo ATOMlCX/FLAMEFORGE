@@ -40,9 +40,20 @@ export interface WebCodecsSupport {
 
 export interface GpuInfo {
   webgl2: boolean;
+  webglAvailable?: boolean;
+  webgpuAvailable?: boolean;
+  webgpuAdapterDescription?: string | null;
   renderer: string | null;
   vendor: string | null;
   isSoftwareRenderer: boolean;
+  isRendererMasked?: boolean;
+  accelerationState?:
+    | 'webgpu_available'
+    | 'webgl_available'
+    | 'hardware_acceleration_unknown'
+    | 'hardware_acceleration_unavailable';
+  accelerationLabel?: string;
+  caveatNote?: string;
 }
 
 export interface LightweightBenchmarkResult {

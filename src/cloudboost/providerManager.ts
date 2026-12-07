@@ -15,7 +15,7 @@ import {
   SelfHostedFrameForgeAdapter,
 } from './adapters';
 import { cloudBoostCredentialManager, type CloudBoostCredentialManager } from './credentialManager';
-import { CLOUDBOOST_PROVIDER_CATALOG } from './providerCatalog';
+import { CLOUDBOOST_PROVIDER_CATALOG, getProviderCatalogEntry } from './providerCatalog';
 import type {
   CloudBoostAdapterAuthInput,
   CloudBoostJobRecord,
@@ -27,6 +27,7 @@ import type {
   ConnectedProviderConfig,
   MediaUploadConsentState,
   ProviderCatalogEntry,
+  ProviderLiveAvailabilitySnapshot,
   ProviderVerificationResult,
 } from './types';
 
@@ -65,6 +66,7 @@ export function scheduleCloudBoostTask(input: CloudBoostScheduleInput): CloudBoo
     providerHealth,
     providerQuota,
     hasUploadConsent,
+    explicitPaidApproval,
     hasCachedProxy,
     requiresLowLatencyInteractive,
   } = input;
@@ -178,7 +180,24 @@ export function scheduleCloudBoostTask(input: CloudBoostScheduleInput): CloudBoo
     };
   }
 
-  // 6) Never silently transfer a task to a paid opt-in provider in automatic mode unless explicitly chosen
+  // 6) Strictly block paid / payment-method-required providers unless user explicitly approved paid usage
+  const hasExplicitPaidApproval = Boolean(
+    explicitPaidApproval === true || connectedProvider.explicitPaidApproval === true
+  );
+  if (connectedProvider.isPaidOptIn && !hasExplicitPaidApproval) {
+    return {
+      target: hasCachedProxy ? 'cached_proxy' : 'local',
+      providerId: 'local_device',
+      requiresMediaUpload: false,
+      requiresExplicitConsent: true,
+      fallbackUsed: true,
+      paidFallbackBlocked: true,
+      reason:
+        'Paid or payment-method-required provider blocked: explicit user approval is required before offloading any job to paid infrastructure.',
+    };
+  }
+
+  // Never silently transfer a task to a paid opt-in provider in automatic mode without upload consent
   if (mode === 'automatic' && connectedProvider.isPaidOptIn && !hasUploadConsent) {
     return {
       target: hasCachedProxy ? 'cached_proxy' : 'local',
@@ -317,6 +336,7 @@ export function canUploadToProvider(
 export class CloudBoostProviderManager {
   private readonly adapters = new Map<CloudBoostProviderId, CloudBoostProviderAdapter>();
   private readonly jobs = new Map<string, CloudBoostJobRecord>();
+  private readonly liveAvailability = new Map<CloudBoostProviderId, ProviderLiveAvailabilitySnapshot>();
   private readonly credentialManager: CloudBoostCredentialManager;
 
   constructor(credentialManager: CloudBoostCredentialManager = cloudBoostCredentialManager) {
@@ -337,6 +357,53 @@ export class CloudBoostProviderManager {
 
   discoverProviders(): readonly ProviderCatalogEntry[] {
     return CLOUDBOOST_PROVIDER_CATALOG;
+  }
+
+  /**
+   * Returns live availability separately from static documentation.
+   * Unverified external providers explicitly report their documented baseline
+   * (never falsely claiming "Available and verified").
+   */
+  getLiveAvailability(providerId: CloudBoostProviderId): ProviderLiveAvailabilitySnapshot {
+    const existing = this.liveAvailability.get(providerId);
+    if (existing) return existing;
+    const entry = getProviderCatalogEntry(providerId);
+    return {
+      providerId,
+      status: entry.id === 'local_device' ? 'Available and verified' : entry.availability,
+      verifiedAt: null,
+      verifiedCapabilities: entry.id === 'local_device' ? [...entry.supportedWorkloads] : [],
+      detail: entry.requiresOfficialDashboardCheck
+        ? entry.dashboardCheckNotice
+        : 'Not verified live yet — run connection verification to confirm live availability.',
+      requiresOfficialDashboardCheck: entry.requiresOfficialDashboardCheck,
+    };
+  }
+
+  getAllLiveAvailability(): Record<CloudBoostProviderId, ProviderLiveAvailabilitySnapshot> {
+    const map = {} as Record<CloudBoostProviderId, ProviderLiveAvailabilitySnapshot>;
+    for (const entry of CLOUDBOOST_PROVIDER_CATALOG) {
+      map[entry.id] = this.getLiveAvailability(entry.id);
+    }
+    return map;
+  }
+
+  recordLiveVerification(result: ProviderVerificationResult): ProviderLiveAvailabilitySnapshot {
+    const entry = getProviderCatalogEntry(result.providerId);
+    const snapshot: ProviderLiveAvailabilitySnapshot = {
+      providerId: result.providerId,
+      status:
+        result.liveAvailability ||
+        (result.ok ? 'Available and verified' : 'Temporarily unavailable'),
+      verifiedAt: result.verifiedAt,
+      verifiedCapabilities: [...result.capabilities],
+      detail: result.ok
+        ? `Verified live (${result.latencyMs} ms) — ${result.capabilities.length} runnable capability(ies) confirmed.`
+        : result.errorMessage || 'Live verification failed.',
+      requiresOfficialDashboardCheck: entry.requiresOfficialDashboardCheck,
+    };
+    this.liveAvailability.set(result.providerId, snapshot);
+    return snapshot;
   }
 
   async verifyProviderConnection(
@@ -391,6 +458,7 @@ export class CloudBoostProviderManager {
     };
 
     const result = await adapter.testConnection(auth);
+    this.recordLiveVerification(result);
     if (result.ok && rawToken?.trim()) {
       this.credentialManager.setCredential(providerId, rawToken.trim());
     }

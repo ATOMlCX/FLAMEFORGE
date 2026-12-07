@@ -22,6 +22,7 @@ import type {
   LowPerformancePromptState,
   MediaUploadConsentState,
   ProviderHealthReport,
+  ProviderLiveAvailabilitySnapshot,
   ProviderVerificationResult,
   UploadedMediaAuditEntry,
 } from '../cloudboost/types';
@@ -55,6 +56,7 @@ interface CloudBoostStoreState {
   mode: CloudBoostProcessingMode;
   connectedProvider: ConnectedProviderConfig | null;
   providerHealth: ProviderHealthReport | null;
+  liveAvailabilityByProvider: Record<CloudBoostProviderId, ProviderLiveAvailabilitySnapshot>;
   lastVerification: ProviderVerificationResult | null;
   isVerifying: boolean;
   deviceAssessment: DeviceAssessmentSummary | null;
@@ -85,6 +87,7 @@ interface CloudBoostStoreState {
     endpointUrl: string;
     rawToken?: string;
     authMode: ConnectedProviderConfig['authMode'];
+    explicitPaidApproval?: boolean;
   }) => Promise<ProviderVerificationResult>;
   refreshProviderHealth: () => Promise<void>;
   disconnectProvider: () => Promise<void>;
@@ -102,6 +105,7 @@ export const useCloudBoostStore = create<CloudBoostStoreState>((set, get) => ({
   mode: 'automatic',
   connectedProvider: null,
   providerHealth: null,
+  liveAvailabilityByProvider: cloudBoostProviderManager.getAllLiveAvailability(),
   lastVerification: null,
   isVerifying: false,
   deviceAssessment: null,
@@ -312,7 +316,59 @@ export const useCloudBoostStore = create<CloudBoostStoreState>((set, get) => ({
     void saveLocalSetting(KEY_WIZARD_DRAFT, JSON.stringify(DEFAULT_WIZARD_DRAFT)).catch(() => {});
   },
 
-  verifyAndConnectProvider: async ({ providerId, endpointUrl, rawToken, authMode }) => {
+  verifyAndConnectProvider: async ({
+    providerId,
+    endpointUrl,
+    rawToken,
+    authMode,
+    explicitPaidApproval = false,
+  }) => {
+    const catalog = getProviderCatalogEntry(providerId);
+    if (catalog.isPaidOrOptInBilling && !explicitPaidApproval) {
+      const blockedResult: ProviderVerificationResult = {
+        ok: false,
+        providerId,
+        endpointUrl,
+        latencyMs: 0,
+        liveAvailability: catalog.availability,
+        checks: [
+          {
+            id: 'authentication',
+            label: 'Explicit Paid Resource Approval',
+            status: 'failed',
+            detail:
+              'This provider requires a paid account or payment method. Confirm explicit paid-resource approval before connecting.',
+          },
+        ],
+        capabilities: [],
+        resources: {
+          cpuAvailable: false,
+          gpuAvailable: false,
+          gpuLabel: 'Not connected',
+          ffmpegAvailable: false,
+          maxConcurrentJobs: 0,
+          tempFileTtlHours: null,
+        },
+        quota: {
+          verifiable: false,
+          dailyJobsUsed: null,
+          dailyJobsLimit: null,
+          remainingJobsToday: null,
+          storageUsedBytes: null,
+          storageCapBytes: null,
+          exhausted: false,
+          summary: 'Explicit paid-provider approval required.',
+        },
+        errorMessage:
+          'Explicit user approval is required before connecting to any paid or payment-method-required provider.',
+        troubleshootingHint:
+          'Review the billing disclosure and check the explicit paid-resource approval box, or switch to Local Device / Self-Hosted on your own PC.',
+        verifiedAt: Date.now(),
+      };
+      set({ lastVerification: blockedResult });
+      return blockedResult;
+    }
+
     set({ isVerifying: true });
     try {
       const result = await cloudBoostProviderManager.verifyProviderConnection(
@@ -325,6 +381,7 @@ export const useCloudBoostStore = create<CloudBoostStoreState>((set, get) => ({
         set({
           isVerifying: false,
           lastVerification: result,
+          liveAvailabilityByProvider: cloudBoostProviderManager.getAllLiveAvailability(),
           providerHealth: {
             status: 'offline',
             latencyMs: result.latencyMs,
@@ -337,7 +394,6 @@ export const useCloudBoostStore = create<CloudBoostStoreState>((set, get) => ({
         return result;
       }
 
-      const catalog = getProviderCatalogEntry(providerId);
       const currentOrigin = typeof window !== 'undefined' ? window.location.origin : undefined;
       const endpointCheck = validateCloudBoostEndpointUrl(result.endpointUrl, {
         allowSameOriginOrLoopback: true,
@@ -355,6 +411,8 @@ export const useCloudBoostStore = create<CloudBoostStoreState>((set, get) => ({
         verifiedCapabilities: result.capabilities,
         isSameOrigin: Boolean(endpointCheck.isSameOrigin),
         isPaidOptIn: catalog.isPaidOrOptInBilling,
+        explicitPaidApproval: catalog.isPaidOrOptInBilling ? Boolean(explicitPaidApproval) : false,
+        billingCategory: catalog.billing.category,
         dataRetentionSummary: catalog.dataRetentionPolicy,
       };
 
@@ -377,6 +435,7 @@ export const useCloudBoostStore = create<CloudBoostStoreState>((set, get) => ({
         connectedProvider: connected,
         mode: nextMode,
         lastVerification: result,
+        liveAvailabilityByProvider: cloudBoostProviderManager.getAllLiveAvailability(),
         providerHealth: {
           status: result.quota.exhausted ? 'degraded' : 'healthy',
           latencyMs: result.latencyMs,

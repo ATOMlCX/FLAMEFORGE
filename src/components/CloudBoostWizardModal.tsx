@@ -72,8 +72,8 @@ const SETUP_METHODS: Array<{
   },
   {
     id: 'configure_cloud_provider',
-    title: 'Configure a supported cloud provider',
-    description: 'Deploy FrameForge Compute on your own Linux cloud VPS (Oracle Free, Hetzner, AWS, GCP, etc.) behind HTTPS.',
+    title: 'Configure a paid cloud VPS (BYOC)',
+    description: 'Deploy FrameForge Compute on your own rented Linux cloud VPS (Hetzner, DigitalOcean, AWS, GCP, etc.) behind HTTPS. Paid cloud account required.',
     defaultProvider: 'user_cloud_vps',
     nextStep: 5,
   },
@@ -103,6 +103,7 @@ export const CloudBoostWizardModal: React.FC = () => {
   const refreshDeviceAssessment = useCloudBoostStore((s) => s.refreshDeviceAssessment);
   const connectedProvider = useCloudBoostStore((s) => s.connectedProvider);
   const providerHealth = useCloudBoostStore((s) => s.providerHealth);
+  const liveAvailabilityByProvider = useCloudBoostStore((s) => s.liveAvailabilityByProvider);
   const lastVerification = useCloudBoostStore((s) => s.lastVerification);
   const isVerifying = useCloudBoostStore((s) => s.isVerifying);
   const mode = useCloudBoostStore((s) => s.mode);
@@ -186,6 +187,9 @@ export const CloudBoostWizardModal: React.FC = () => {
       endpointUrl: endpointToTest,
       rawToken: draft.authMode === 'bearer_token' ? volatileToken : undefined,
       authMode: draft.selectedProviderId === 'local_device' ? 'none' : draft.authMode,
+      explicitPaidApproval: selectedEntry.isPaidOrOptInBilling
+        ? Boolean(draft.explicitPaidApproval)
+        : false,
     });
 
     if (result.ok) {
@@ -204,6 +208,7 @@ export const CloudBoostWizardModal: React.FC = () => {
       if (methodDef) {
         updateWizardDraft({
           selectedProviderId: methodDef.defaultProvider,
+          explicitPaidApproval: false,
           step: methodDef.nextStep,
         });
         return;
@@ -434,6 +439,66 @@ export const CloudBoostWizardModal: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* Explicit GPU, WebGPU, WebGL, WebCodecs & VideoDecoder Probe Breakdown */}
+                  {deviceCapabilities && (
+                    <div className="rounded-lg border border-[#222834] bg-[#0D1016] p-3.5 space-y-2" data-testid="hardware-probe-details">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-white">GPU &amp; Video Codec Probe</span>
+                        <span className="font-mono text-[11px] text-amber-300" data-testid="gpu-acceleration-label">
+                          {deviceCapabilities.gpu.accelerationLabel ||
+                            (deviceCapabilities.gpu.webgpuAvailable
+                              ? 'WebGPU available'
+                              : deviceCapabilities.gpu.webgl2 && !deviceCapabilities.gpu.isSoftwareRenderer
+                                ? 'WebGL available'
+                                : deviceCapabilities.gpu.isSoftwareRenderer
+                                  ? 'Hardware acceleration unavailable'
+                                  : 'Hardware acceleration unknown')}
+                        </span>
+                      </div>
+                      <dl className="grid grid-cols-1 gap-x-4 gap-y-1.5 text-[11px] sm:grid-cols-2">
+                        <div>
+                          <dt className="text-[#7C8798]">WebGPU Adapter</dt>
+                          <dd className="text-[#E2E8F0]">
+                            {deviceCapabilities.gpu.webgpuAvailable
+                              ? `Available (${deviceCapabilities.gpu.webgpuAdapterDescription || 'verified adapter'})`
+                              : 'Not detected (requires navigator.gpu + usable adapter)'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-[#7C8798]">WebGL Context</dt>
+                          <dd className="text-[#E2E8F0]">
+                            {deviceCapabilities.gpu.webgl2
+                              ? `WebGL2 (${deviceCapabilities.gpu.isRendererMasked ? 'renderer masked — hardware unverified' : deviceCapabilities.gpu.renderer || 'context created'})`
+                              : deviceCapabilities.gpu.webglAvailable
+                                ? `WebGL1 (${deviceCapabilities.gpu.renderer || 'context created'})`
+                                : 'Unavailable'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-[#7C8798]">WebCodecs API</dt>
+                          <dd className="text-[#E2E8F0]">
+                            {deviceCapabilities.webCodecs.supported
+                              ? `Available (H.264 enc: ${deviceCapabilities.webCodecs.h264Encode ? 'Yes' : 'No'}, HW enc: ${deviceCapabilities.webCodecs.h264HardwareEncode ? 'Yes' : 'No'})`
+                              : 'Unavailable on this browser'}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-[#7C8798]">VideoDecoder Support</dt>
+                          <dd className="text-[#E2E8F0]">
+                            {deviceCapabilities.webCodecs.h264Decode || deviceCapabilities.webCodecs.vp9Decode
+                              ? `Supported (H.264: ${deviceCapabilities.webCodecs.h264Decode ? 'Yes' : 'No'}, VP9: ${deviceCapabilities.webCodecs.vp9Decode ? 'Yes' : 'No'}, HW decode: ${deviceCapabilities.webCodecs.hardwareDecode ? 'Yes' : 'Unknown/No'})`
+                              : 'Not exposed (falls back to HTML5 video decoder)'}
+                          </dd>
+                        </div>
+                      </dl>
+                      {deviceCapabilities.gpu.caveatNote && (
+                        <p className="border-t border-[#1D232E] pt-1.5 text-[11px] text-[#94A3B8]">
+                          {deviceCapabilities.gpu.caveatNote}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
                   <div className="rounded-lg border border-[#222834] bg-[#0D1016] p-3.5 space-y-2">
                     <div className="font-semibold text-white">
                       Recommendation:{' '}
@@ -463,24 +528,31 @@ export const CloudBoostWizardModal: React.FC = () => {
           {step === 3 && (
             <div className="space-y-3">
               <div>
-                <h3 className="text-base font-semibold text-white">Verified Provider Discovery</h3>
+                <h3 className="text-base font-semibold text-white">Provider Discovery &amp; Billing Transparency</h3>
                 <p className="mt-0.5 text-[#94A3B8]">
-                  Every provider is labelled honestly with real capabilities, quotas, billing status, and data retention rules. No unverified free GPUs are claimed.
+                  Static documentation is separated from live verification. Every provider discloses free-tier limits, GPU availability, payment-method requirements, billing risk, and last verification date.
                 </p>
               </div>
 
-              <div className="space-y-2.5">
+              <div className="space-y-3">
                 {CLOUDBOOST_PROVIDER_CATALOG.map((provider) => {
                   const isSelected = draft.selectedProviderId === provider.id;
+                  const liveSnap = liveAvailabilityByProvider[provider.id];
+                  const liveStatus = liveSnap?.status || provider.availability;
                   const availabilityColor =
-                    provider.availability === 'Available'
+                    liveStatus === 'Available and verified'
                       ? 'text-emerald-300'
-                      : provider.availability === 'Requires manual configuration'
+                      : liveStatus === 'Requires manual configuration' ||
+                          liveStatus === 'Documentation verified, availability unknown'
                         ? 'text-amber-300'
-                        : 'text-[#94A3B8]';
+                        : liveStatus === 'Paid' || liveStatus === 'Requires payment method'
+                          ? 'text-orange-300'
+                          : 'text-[#94A3B8]';
+                  const b = provider.billing;
                   return (
                     <div
                       key={provider.id}
+                      data-testid={`provider-card-${provider.id}`}
                       className={`rounded-lg border p-3.5 transition-colors ${
                         isSelected
                           ? 'border-amber-500/70 bg-[#151A24]'
@@ -489,19 +561,34 @@ export const CloudBoostWizardModal: React.FC = () => {
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="text-sm font-semibold text-white">{provider.name}</div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[#94A3B8]">
-                            <span className={`font-medium ${availabilityColor}`}>{provider.availability}</span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-semibold text-white">{provider.name}</span>
+                            <span className="rounded border border-[#2B3342] bg-[#161B25] px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                              Cat {b.category} · {b.categoryLabel}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#94A3B8]">
+                            <span>
+                              <strong className="text-[#CBD5E1]">Live:</strong>{' '}
+                              <span className={`font-medium ${availabilityColor}`}>{liveStatus}</span>
+                              {liveSnap?.verifiedAt
+                                ? ` (checked ${new Date(liveSnap.verifiedAt).toLocaleTimeString()})`
+                                : ''}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              <strong className="text-[#CBD5E1]">Docs:</strong> {provider.availability} (verified {provider.lastVerifiedDate})
+                            </span>
                             <span aria-hidden="true">·</span>
                             <span>{provider.supportsVideoRendering ? 'Video rendering supported' : 'Not a video renderer'}</span>
                             <span aria-hidden="true">·</span>
                             <a
-                              href={provider.officialWebsite}
+                              href={b.officialDocsUrl}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="inline-flex items-center gap-1 text-sky-300 hover:underline"
                             >
-                              <span>Official site</span>
+                              <span>Official docs</span>
                               <ExternalLink className="h-3 w-3" aria-hidden="true" />
                             </a>
                           </div>
@@ -510,7 +597,12 @@ export const CloudBoostWizardModal: React.FC = () => {
                         {provider.isConnectableCompute && (
                           <button
                             type="button"
-                            onClick={() => updateWizardDraft({ selectedProviderId: provider.id })}
+                            onClick={() =>
+                              updateWizardDraft({
+                                selectedProviderId: provider.id,
+                                explicitPaidApproval: false,
+                              })
+                            }
                             className={`min-h-[36px] rounded px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                               isSelected
                                 ? 'bg-amber-500 text-[#0B0D10]'
@@ -524,28 +616,44 @@ export const CloudBoostWizardModal: React.FC = () => {
 
                       <p className="mt-2 leading-relaxed text-[#CBD5E1]">{provider.summary}</p>
 
-                      <dl className="mt-2.5 grid grid-cols-1 gap-x-4 gap-y-1.5 border-t border-[#1D232E] pt-2.5 text-[11px] sm:grid-cols-2">
+                      {provider.requiresOfficialDashboardCheck && (
+                        <div className="mt-2 rounded border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-100">
+                          <strong>Check official dashboard:</strong> {provider.dashboardCheckNotice}
+                        </div>
+                      )}
+
+                      <dl className="mt-2.5 grid grid-cols-1 gap-x-4 gap-y-1.5 border-t border-[#1D232E] pt-2.5 text-[11px] sm:grid-cols-2 lg:grid-cols-3">
                         <div>
-                          <dt className="text-[#7C8798]">CPU &amp; GPU</dt>
+                          <dt className="text-[#7C8798]">Free Processing / CPU / GPU</dt>
                           <dd className="text-[#E2E8F0]">
-                            {provider.cpuAvailability} · {provider.gpuAvailability}
+                            Processing: <strong>{b.freeProcessingAvailable}</strong> · CPU: <strong>{b.freeCpuAvailable}</strong> · GPU: <strong>{b.freeGpuAvailable}</strong>
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-[#7C8798]">Free Tier &amp; Billing</dt>
+                          <dt className="text-[#7C8798]">Payment Method &amp; Billing Account</dt>
                           <dd className="text-[#E2E8F0]">
-                            {provider.freeTierEligibility} ({provider.billingRequirement})
+                            Payment method: <strong>{b.paymentMethodRequired}</strong> · Billing acct: <strong>{b.billingAccountRequired}</strong> · Trial/credits: <strong>{b.trialOrPromoCredits}</strong>
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-[#7C8798]">Authentication &amp; Quotas</dt>
+                          <dt className="text-[#7C8798]">Automatic Billing Risk</dt>
+                          <dd className="text-[#E2E8F0]">{b.automaticBillingRisk}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-[#7C8798]">Usage Quotas</dt>
+                          <dd className="text-[#E2E8F0]">{b.usageQuotas}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-[#7C8798]">Storage &amp; Bandwidth Limits</dt>
                           <dd className="text-[#E2E8F0]">
-                            {provider.authenticationRequirement} · {provider.quotasAndRestrictions}
+                            {b.storageLimitations} · {b.bandwidthLimitations}
                           </dd>
                         </div>
                         <div>
-                          <dt className="text-[#7C8798]">Data Retention</dt>
-                          <dd className="text-[#E2E8F0]">{provider.dataRetentionPolicy}</dd>
+                          <dt className="text-[#7C8798]">Availability &amp; Retention</dt>
+                          <dd className="text-[#E2E8F0]">
+                            {b.suspensionAndAvailabilityConditions} · {provider.dataRetentionPolicy}
+                          </dd>
                         </div>
                       </dl>
                     </div>
@@ -851,6 +959,25 @@ export const CloudBoostWizardModal: React.FC = () => {
                     )}
                   </div>
 
+                  {selectedEntry.isPaidOrOptInBilling && (
+                    <label className="flex items-start gap-2.5 rounded border border-orange-500/40 bg-orange-500/10 p-3 text-[11px] text-orange-100">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(draft.explicitPaidApproval)}
+                        onChange={(e) =>
+                          updateWizardDraft({ explicitPaidApproval: e.target.checked })
+                        }
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-amber-500"
+                      />
+                      <span>
+                        <strong className="text-white">
+                          Explicit Paid Resource Approval (Category {selectedEntry.billing.category}):
+                        </strong>{' '}
+                        I understand that <strong>{selectedEntry.name}</strong> is a paid or payment-method-required external service billed directly by my provider ({selectedEntry.billing.automaticBillingRisk}) and I explicitly approve connecting to it.
+                      </span>
+                    </label>
+                  )}
+
                   <p className="text-[11px] text-[#94A3B8]">
                     Security guarantee: Access tokens are held strictly in browser RAM for this session — never saved to Firestore, localStorage, IndexedDB, or project backups. Never paste credentials into public chats.
                   </p>
@@ -862,7 +989,7 @@ export const CloudBoostWizardModal: React.FC = () => {
                     <span>Local Device Processing Only</span>
                   </div>
                   <p className="mt-1 text-[11px] text-[#94A3B8]">
-                    No remote endpoint or credentials required. Run verification to confirm your browser’s local rendering capabilities.
+                    No remote endpoint or credentials required. Run verification to probe real browser WebGPU/WebGL, WebCodecs, and MediaRecorder capabilities.
                   </p>
                 </div>
               )}
@@ -870,7 +997,10 @@ export const CloudBoostWizardModal: React.FC = () => {
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={isVerifying}
+                  disabled={
+                    isVerifying ||
+                    (selectedEntry.isPaidOrOptInBilling && !draft.explicitPaidApproval)
+                  }
                   onClick={() => void handleRunVerification()}
                   className="inline-flex min-h-[44px] items-center gap-2 rounded bg-amber-500 px-4 py-2 text-xs font-semibold text-[#0B0D10] hover:bg-amber-400 disabled:opacity-50"
                 >

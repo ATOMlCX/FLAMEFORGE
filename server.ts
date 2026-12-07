@@ -38,10 +38,12 @@ import {
   verifyOptionalBackendToken,
 } from './src/server/securityMiddleware';
 import {
+  assertProductionAuthConfiguration,
+  createAdminOnlyMiddleware,
   createAuthAndOwnershipMiddleware,
   getRequestPrincipal,
   isOwnerAuthorized,
-  resolveFirebaseProjectId,
+  resolveBackendAuthPolicy,
 } from './src/server/firebaseAuth';
 import {
   validateProbedMediaMetadata,
@@ -78,23 +80,31 @@ app.use((req, res, next) => {
   jsonDefaultLimit(req, res, next);
 });
 
-const firebaseProjectId = resolveFirebaseProjectId(process.env);
-const requireFirebaseAuth = process.env.REQUIRE_FIREBASE_AUTH === 'true';
+const authPolicy = resolveBackendAuthPolicy(process.env);
+const firebaseProjectId = authPolicy.firebaseProjectId;
+const requireFirebaseAuth = authPolicy.requireAuth;
 const tempFileTtlHours = Math.max(1, Math.min(72, Number(process.env.TEMP_FILE_TTL_HOURS) || 6));
 
-const optionalAuthMiddleware = createAuthAndOwnershipMiddleware({
+const diagnosticReadAuthMiddleware = createAuthAndOwnershipMiddleware({
   projectId: firebaseProjectId,
   requireAuth: false,
+  allowUnauthenticatedRead: true,
 });
 const protectedAuthMiddleware = createAuthAndOwnershipMiddleware({
   projectId: firebaseProjectId,
   requireAuth: requireFirebaseAuth,
+  allowUnauthenticatedRead: false,
 });
+const adminOnlyMiddleware = createAdminOnlyMiddleware();
 
 // Authenticate & bind request principal BEFORE rate limiters so per-user limits use verified uids
 app.use('/api', (req, res, next) => {
+  if (req.path.startsWith('/admin/')) {
+    adminOnlyMiddleware(req, res, next);
+    return;
+  }
   if (req.path === '/health' || req.path === '/cloud/quota') {
-    void optionalAuthMiddleware(req, res, next);
+    void diagnosticReadAuthMiddleware(req, res, next);
     return;
   }
   void protectedAuthMiddleware(req, res, next);
@@ -216,6 +226,8 @@ app.get('/api/health', (_req, res) => {
     quotaStatus: quota.status,
     firebaseAuthConfigured: Boolean(firebaseProjectId),
     requireFirebaseAuth,
+    deploymentAuthMode: authPolicy.deploymentMode,
+    ipIdentityDisabled: true,
     tempFileTtlHours,
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
     aiAvailable: Boolean(process.env.GEMINI_API_KEY),
@@ -224,6 +236,38 @@ app.get('/api/health', (_req, res) => {
       perUser: aiDailyUserLimit,
       global: aiDailyGlobalLimit,
     },
+  });
+});
+
+// Protected Administrative & Internal Diagnostics Endpoints (strictly gated by ADMIN_API_TOKEN)
+app.get('/api/admin/diagnostics', (_req, res) => {
+  res.json({
+    ok: true,
+    deploymentAuthMode: authPolicy.deploymentMode,
+    requireFirebaseAuth,
+    firebaseAuthConfigured: Boolean(firebaseProjectId),
+    ffmpegAvailable,
+    hasActiveRenders: renderManager.hasActiveRenders(),
+    tempFileTtlHours,
+    quota: quotaManager.getSnapshot(),
+  });
+});
+
+app.post('/api/admin/storage/cleanup-all', (_req, res) => {
+  if (renderManager.hasActiveRenders()) {
+    res.status(409).json({
+      error: 'A cloud render job is currently active. Cancel or wait for it to finish before clearing global workspace storage.',
+      quota: quotaManager.getSnapshot(),
+    });
+    return;
+  }
+  const { removedItems, snapshot } = quotaManager.cleanupWorkspaceStorage();
+  renderManager.clearMediaRegistry();
+  res.json({
+    ok: true,
+    scope: 'global-admin',
+    removedItems,
+    quota: snapshot,
   });
 });
 
@@ -382,7 +426,12 @@ app.get('/api/cloudboost/privacy-audit', (req, res) => {
 // Owner-scoped workspace cleanup so callers can reclaim ₹0 free storage without affecting other users
 app.post('/api/cloud/storage/cleanup', (req, res) => {
   const principal = getRequestPrincipal(req);
-  if (principal.authMethod === 'backend-token') {
+  if (!principal.ownerId) {
+    res.status(401).json({ error: 'Authentication required to clean up workspace files.' });
+    return;
+  }
+
+  if (principal.isAdmin && principal.authMethod === 'admin-token') {
     if (renderManager.hasActiveRenders()) {
       res.status(409).json({
         error: 'A cloud render job is currently active. Cancel or wait for it to finish before clearing workspace storage.',
@@ -1298,7 +1347,9 @@ app.post('/api/ai/transcribe', createRateLimitMiddleware(aiApiLimiter, 'AI trans
 });
 
 async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production';
+  // Fail closed in production if required authentication is not configured
+  const validatedAuth = assertProductionAuthConfiguration(process.env);
+  const isProd = validatedAuth.isProduction;
   const httpServer = http.createServer(app);
 
   if (!isProd) {

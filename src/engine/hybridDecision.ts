@@ -41,7 +41,14 @@ export function classifyDeviceTier(
     caps.benchmark.cpuComputeMs > 32 ||
     (caps.benchmark.videoDecodeMs !== undefined && caps.benchmark.videoDecodeMs > 35);
 
-  const hasHardwareGpu = caps.gpu.webgl2 && !caps.gpu.isSoftwareRenderer;
+  const hasHardwareGpu =
+    Boolean(caps.gpu.webgpuAvailable) ||
+    caps.gpu.accelerationState === 'webgpu_available' ||
+    (caps.gpu.webgl2 &&
+      !caps.gpu.isSoftwareRenderer &&
+      !caps.gpu.isRendererMasked &&
+      caps.gpu.accelerationState !== 'hardware_acceleration_unknown' &&
+      caps.gpu.accelerationState !== 'hardware_acceleration_unavailable');
   const hasHardwareVideo =
     caps.webCodecs.h264HardwareEncode ||
     Boolean(caps.webCodecs.hardwareDecode) ||
@@ -148,15 +155,34 @@ export function computeLocalSuitabilityScore(
     reasons.push('Hardware video decoding supported.');
   }
 
-  // 4. GPU acceleration check
-  if (caps.gpu.webgl2 && !caps.gpu.isSoftwareRenderer) {
+  // 4. Honest GPU acceleration check (WebGPU / WebGL / Unknown / Unavailable)
+  if (caps.gpu.webgpuAvailable || caps.gpu.accelerationState === 'webgpu_available') {
+    score += 10;
+    const desc = caps.gpu.webgpuAdapterDescription || caps.gpu.renderer;
+    reasons.push(
+      desc
+        ? `WebGPU adapter available (${desc.slice(0, 48)}).`
+        : 'WebGPU adapter available (verified via navigator.gpu.requestAdapter).'
+    );
+  } else if (caps.gpu.accelerationState === 'hardware_acceleration_unknown' || caps.gpu.isRendererMasked) {
+    // Do not inflate or over-penalize when browser masks GPU renderer info; let live FPS refine tier
+    reasons.push(
+      'Hardware acceleration status is UNKNOWN (browser masked GPU details; refined dynamically via live playback FPS).'
+    );
+  } else if (caps.gpu.webgl2 && !caps.gpu.isSoftwareRenderer && caps.gpu.accelerationState !== 'hardware_acceleration_unavailable') {
     score += 8;
     if (caps.gpu.renderer) {
-      reasons.push(`Hardware GPU detected (${caps.gpu.renderer.slice(0, 48)}).`);
+      reasons.push(`WebGL2 context available (${caps.gpu.renderer.slice(0, 48)}).`);
+    } else {
+      reasons.push('WebGL2 context available (hardware video acceleration depends on browser/OS).');
     }
-  } else if (caps.gpu.isSoftwareRenderer) {
+  } else if (caps.gpu.isSoftwareRenderer || caps.gpu.accelerationState === 'hardware_acceleration_unavailable') {
     score -= 14;
-    reasons.push('Software GPU renderer detected — lower preview resolution and proxies recommended.');
+    reasons.push(
+      caps.gpu.isSoftwareRenderer
+        ? 'Hardware acceleration unavailable (software renderer detected) — lower preview resolution and proxies recommended.'
+        : 'Hardware acceleration unavailable (no WebGL/WebGPU acceleration detected).'
+    );
   } else {
     score -= 8;
     reasons.push('WebGL2 GPU acceleration unavailable.');

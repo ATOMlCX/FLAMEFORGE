@@ -9,6 +9,10 @@
 
 import { buildApiAuthHeaders, resolveApiUrl } from '../platform/platformAdapter';
 import { redactSecretsFromText, validateCloudBoostEndpointUrl } from './endpointSecurity';
+import {
+  detectBrowserHardwareCapabilities,
+  type HardwareProbeEnvironment,
+} from './hardwareDetection';
 import { getProviderCatalogEntry } from './providerCatalog';
 import type {
   CloudBoostAdapterAuthInput,
@@ -77,16 +81,21 @@ export class LocalBrowserAdapter implements CloudBoostProviderAdapter {
   readonly id: CloudBoostProviderId = 'local_device';
   readonly name = 'Local Device Processing (Built-In)';
   readonly category = 'local_only' as const;
-  readonly availability = 'Available' as const;
+  readonly availability = 'Available and verified' as const;
+  private readonly probeEnv?: HardwareProbeEnvironment;
+
+  constructor(probeEnv?: HardwareProbeEnvironment) {
+    this.probeEnv = probeEnv;
+  }
 
   async testConnection(): Promise<ProviderVerificationResult> {
     const start = Date.now();
     const hasMediaRecorder = typeof MediaRecorder !== 'undefined';
-    const hasWebCodecs = typeof window !== 'undefined' && 'VideoEncoder' in window;
     const hasIndexedDb = typeof indexedDB !== 'undefined';
     const caps = await this.discoverCapabilities();
     const resources = await this.getResources();
     const quota = await this.getQuota();
+    const hasWebCodecs = Boolean(resources.webCodecsAvailable);
 
     const checks: VerificationCheckItem[] = [
       {
@@ -109,19 +118,15 @@ export class LocalBrowserAdapter implements CloudBoostProviderAdapter {
       },
       {
         id: 'resources',
-        label: 'Device Compute',
+        label: 'Device Compute & GPU Probe',
         status: 'passed',
-        detail: hasWebCodecs
-          ? 'WebCodecs + Canvas 2D available on this browser.'
-          : hasMediaRecorder
-            ? 'MediaRecorder + Canvas 2D available on this browser.'
-            : 'Canvas 2D preview available (limited browser export codecs).',
+        detail: `${resources.gpuLabel} · WebCodecs: ${hasWebCodecs ? 'Yes' : 'No'} · VideoDecoder: ${resources.videoDecoderSupported ? 'Yes' : 'No'} · MediaRecorder: ${hasMediaRecorder ? 'Yes' : 'No'}`,
       },
       {
         id: 'quota',
         label: 'Quota & Cost',
         status: 'passed',
-        detail: '₹0 unlimited local processing (bounded only by local storage).',
+        detail: 'User-owned device hardware (₹0 provider compute charges, bounded by local RAM/storage).',
       },
       {
         id: 'job_submission',
@@ -154,6 +159,7 @@ export class LocalBrowserAdapter implements CloudBoostProviderAdapter {
       providerId: this.id,
       endpointUrl: 'local://device',
       latencyMs: Math.max(1, Date.now() - start),
+      liveAvailability: 'Available and verified',
       checks,
       capabilities: caps,
       resources,
@@ -167,10 +173,14 @@ export class LocalBrowserAdapter implements CloudBoostProviderAdapter {
   }
 
   async getResources(): Promise<ProviderResourceInfo> {
+    const hardware = await detectBrowserHardwareCapabilities(this.probeEnv);
     return {
       cpuAvailable: true,
-      gpuAvailable: typeof document !== 'undefined',
-      gpuLabel: 'Browser WebGL2 / Hardware Decode (if supported)',
+      gpuAvailable: hardware.gpuAvailable,
+      gpuAccelerationState: hardware.accelerationState,
+      gpuLabel: hardware.gpuLabel,
+      webCodecsAvailable: hardware.webCodecs.webCodecsAvailable,
+      videoDecoderSupported: hardware.webCodecs.videoDecoderSupported,
       ffmpegAvailable: false,
       maxConcurrentJobs: 1,
       tempFileTtlHours: null,
@@ -231,7 +241,7 @@ export class SelfHostedFrameForgeAdapter implements CloudBoostProviderAdapter {
   readonly id: CloudBoostProviderId;
   readonly name: string;
   readonly category: 'self_hosted' | 'user_owned_cloud';
-  readonly availability: 'Available' | 'Requires manual configuration';
+  readonly availability: 'Requires manual configuration' | 'Paid';
   private readonly fetchImpl: typeof fetch;
 
   constructor(
@@ -243,7 +253,7 @@ export class SelfHostedFrameForgeAdapter implements CloudBoostProviderAdapter {
     this.name = entry.name;
     this.category = variant === 'self_hosted_frameforge' ? 'self_hosted' : 'user_owned_cloud';
     this.availability =
-      variant === 'self_hosted_frameforge' ? 'Available' : 'Requires manual configuration';
+      variant === 'self_hosted_frameforge' ? 'Requires manual configuration' : 'Paid';
     this.fetchImpl = fetchImpl
       ? (input, init) => fetchImpl(input, init)
       : (input, init) => globalThis.fetch(input, init);
@@ -531,6 +541,7 @@ export class SelfHostedFrameForgeAdapter implements CloudBoostProviderAdapter {
         providerId: this.id,
         endpointUrl: baseUrl,
         latencyMs: Date.now() - started,
+        liveAvailability: allCorePassed ? 'Available and verified' : 'Temporarily unavailable',
         checks,
         capabilities,
         resources,
@@ -554,6 +565,7 @@ export class SelfHostedFrameForgeAdapter implements CloudBoostProviderAdapter {
         providerId: this.id,
         endpointUrl: baseUrl,
         latencyMs: Date.now() - started,
+        liveAvailability: 'Temporarily unavailable',
         checks,
         capabilities: [],
         resources: defaultResources(),
@@ -746,7 +758,7 @@ export class CloudflareCoordinatorAdapterClient implements CloudBoostProviderAda
   readonly id: CloudBoostProviderId = 'cloudflare_coordinator';
   readonly name = 'Cloudflare Workers Job Coordinator (Metadata Only)';
   readonly category = 'shared_service' as const;
-  readonly availability = 'Available' as const;
+  readonly availability = 'Documentation verified, availability unknown' as const;
   private readonly fetchImpl: typeof fetch;
 
   constructor(fetchImpl?: typeof fetch) {
@@ -769,13 +781,16 @@ export class CloudflareCoordinatorAdapterClient implements CloudBoostProviderAda
         providerId: this.id,
         endpointUrl: 'https://frameforge-coordinator.jkmukesh1806.workers.dev',
         latencyMs: Date.now() - started,
+        liveAvailability: configured
+          ? 'Available and verified'
+          : 'Requires manual configuration',
         checks: [
           {
             id: 'endpoint_reachable',
             label: 'Coordinator Status',
             status: 'passed',
             detail: configured
-              ? 'Cloudflare Workers Free coordinator is configured on backend (JOB_STATUS KV).'
+              ? 'Cloudflare Workers Free coordinator is configured on backend (JOB_STATUS KV). Check your Cloudflare Dashboard for live daily quota.'
               : 'Built-in local coordinator active; optional Cloudflare Workers Free URL is not set on server.',
           },
           {
@@ -795,14 +810,15 @@ export class CloudflareCoordinatorAdapterClient implements CloudBoostProviderAda
           tempFileTtlHours: null,
         },
         quota: {
-          verifiable: true,
+          verifiable: false,
           dailyJobsUsed: null,
           dailyJobsLimit: 100_000,
           remainingJobsToday: null,
           storageUsedBytes: null,
           storageCapBytes: null,
           exhausted: false,
-          summary: '100k coordination req/day Free tier · zero video rendering.',
+          summary:
+            'Documented Workers Free limit: 100k coordination req/day (metadata only, zero rendering). Check your Cloudflare Dashboard for live usage.',
         },
         verifiedAt: Date.now(),
       };
@@ -812,6 +828,7 @@ export class CloudflareCoordinatorAdapterClient implements CloudBoostProviderAda
         providerId: this.id,
         endpointUrl: 'https://frameforge-coordinator.jkmukesh1806.workers.dev',
         latencyMs: Date.now() - started,
+        liveAvailability: 'Temporarily unavailable',
         checks: [
           {
             id: 'endpoint_reachable',

@@ -41,7 +41,16 @@ import {
   canUploadToProvider,
   scheduleCloudBoostTask,
 } from './providerManager';
-import type { ConnectedProviderConfig, DeviceAssessmentSummary } from './types';
+import {
+  detectBrowserHardwareCapabilities,
+  GPU_ACCELERATION_LABELS,
+} from './hardwareDetection';
+import {
+  PROVIDER_BILLING_CATEGORY_LABELS,
+  type ConnectedProviderConfig,
+  type DeviceAssessmentSummary,
+  type ProviderAvailabilityLabel,
+} from './types';
 import type { DeviceCapabilitiesReport, ProjectWorkloadProfile } from '../types/hybrid';
 import type { ProjectData } from '../types/project';
 import { createProjectBackupPayload } from '../engine/projectBackup';
@@ -639,3 +648,286 @@ test('11 & 12. Honest provider catalog & placeholder-only configuration template
   assert.ok(templates.configJson.includes('"volatile-memory-only"'));
   assert.ok(templates.configJson.includes('"paidFallbackAllowed": false'));
 });
+
+test('16. Real GPU, WebGL, WebGPU, WebCodecs & VideoDecoder detection never assumes document implies GPU', async () => {
+  // 1) Non-browser / Node environment returns explicit UNKNOWN (gpuAvailable=false)
+  const nodeProbe = await detectBrowserHardwareCapabilities({
+    document: null,
+    navigator: null,
+    window: null,
+  });
+  assert.equal(nodeProbe.accelerationState, 'hardware_acceleration_unknown');
+  assert.equal(nodeProbe.accelerationLabel, GPU_ACCELERATION_LABELS.hardware_acceleration_unknown);
+  assert.equal(nodeProbe.gpuAvailable, false);
+  assert.equal(nodeProbe.isUnknown, true);
+
+  // LocalBrowserAdapter.getResources() in Node must NOT falsely report gpuAvailable=true
+  const localAdapter = new LocalBrowserAdapter({ document: null, navigator: null, window: null });
+  const localRes = await localAdapter.getResources();
+  assert.equal(localRes.gpuAvailable, false);
+  assert.equal(localRes.gpuAccelerationState, 'hardware_acceleration_unknown');
+
+  // 2) Browser where document exists but WebGL returns null -> hardware_acceleration_unavailable
+  const noWebGlDoc = {
+    createElement: () => ({
+      getContext: () => null,
+    }),
+  } as unknown as Pick<Document, 'createElement'>;
+  const noWebGlProbe = await detectBrowserHardwareCapabilities({
+    document: noWebGlDoc,
+    navigator: {},
+    window: {},
+  });
+  assert.equal(noWebGlProbe.accelerationState, 'hardware_acceleration_unavailable');
+  assert.equal(noWebGlProbe.gpuAvailable, false);
+  assert.equal(noWebGlProbe.webglAvailable, false);
+
+  // 3) Software WebGL renderer (SwiftShader) -> hardware_acceleration_unavailable
+  let loseContextCalled = false;
+  const softwareGl = {
+    RENDERER: 0x1f01,
+    VENDOR: 0x1f00,
+    getExtension: (name: string) => {
+      if (name === 'WEBGL_debug_renderer_info') {
+        return { UNMASKED_RENDERER_WEBGL: 0x9246, UNMASKED_VENDOR_WEBGL: 0x9245 };
+      }
+      if (name === 'WEBGL_lose_context') {
+        return { loseContext: () => { loseContextCalled = true; } };
+      }
+      return null;
+    },
+    getParameter: (param: number) =>
+      param === 0x9246 ? 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))' : 'Google Inc.',
+  };
+  const softDoc = {
+    createElement: () => ({
+      getContext: (type: string) => (type === 'webgl2' ? softwareGl : null),
+    }),
+  } as unknown as Pick<Document, 'createElement'>;
+  const softProbe = await detectBrowserHardwareCapabilities({
+    document: softDoc,
+    navigator: {},
+    window: {},
+  });
+  assert.equal(softProbe.accelerationState, 'hardware_acceleration_unavailable');
+  assert.equal(softProbe.isSoftwareRenderer, true);
+  assert.equal(softProbe.gpuAvailable, false);
+  assert.equal(loseContextCalled, true);
+
+  // 4) Masked WebGL renderer -> explicit hardware_acceleration_unknown (WebGL alone doesn't prove HW accel)
+  const maskedGl = {
+    RENDERER: 0x1f01,
+    VENDOR: 0x1f00,
+    getExtension: (name: string) =>
+      name === 'WEBGL_lose_context' ? { loseContext: () => {} } : null,
+    getParameter: (param: number) => (param === 0x1f01 ? 'WebKit WebGL' : 'WebKit'),
+  };
+  const maskedProbe = await detectBrowserHardwareCapabilities({
+    document: {
+      createElement: () => ({
+        getContext: (type: string) => (type === 'webgl2' ? maskedGl : null),
+      }),
+    } as unknown as Pick<Document, 'createElement'>,
+    navigator: {},
+    window: {},
+  });
+  assert.equal(maskedProbe.webglAvailable, true);
+  assert.equal(maskedProbe.isRendererMasked, true);
+  assert.equal(maskedProbe.accelerationState, 'hardware_acceleration_unknown');
+  assert.equal(maskedProbe.gpuAvailable, false);
+
+  // 5) Real unmasked WebGL2 GPU -> webgl_available
+  const hwGl = {
+    RENDERER: 0x1f01,
+    VENDOR: 0x1f00,
+    getExtension: (name: string) => {
+      if (name === 'WEBGL_debug_renderer_info') {
+        return { UNMASKED_RENDERER_WEBGL: 0x9246, UNMASKED_VENDOR_WEBGL: 0x9245 };
+      }
+      if (name === 'WEBGL_lose_context') return { loseContext: () => {} };
+      return null;
+    },
+    getParameter: (param: number) =>
+      param === 0x9246 ? 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11)' : 'NVIDIA Corporation',
+  };
+  const hwWebGlProbe = await detectBrowserHardwareCapabilities({
+    document: {
+      createElement: () => ({
+        getContext: (type: string) => (type === 'webgl2' ? hwGl : null),
+      }),
+    } as unknown as Pick<Document, 'createElement'>,
+    navigator: { gpu: { requestAdapter: async () => null } },
+    window: {},
+  });
+  assert.equal(hwWebGlProbe.accelerationState, 'webgl_available');
+  assert.equal(hwWebGlProbe.gpuAvailable, true);
+  assert.equal(hwWebGlProbe.webgpuAvailable, false);
+
+  // 6) Usable WebGPU adapter + separate VideoDecoder probe -> webgpu_available
+  const webGpuProbe = await detectBrowserHardwareCapabilities({
+    document: noWebGlDoc,
+    navigator: {
+      gpu: {
+        requestAdapter: async () => ({
+          isFallbackAdapter: false,
+          info: { vendor: 'apple', device: 'Apple M3 GPU' },
+        }),
+      },
+    },
+    window: {
+      VideoDecoder: {
+        isConfigSupported: async (cfg: Record<string, unknown>) => ({
+          supported: cfg.codec === 'avc1.42001E',
+        }),
+      },
+    },
+  });
+  assert.equal(webGpuProbe.accelerationState, 'webgpu_available');
+  assert.equal(webGpuProbe.webgpuAvailable, true);
+  assert.equal(webGpuProbe.gpuAvailable, true);
+  assert.equal(webGpuProbe.webCodecs.webCodecsAvailable, true);
+  assert.equal(webGpuProbe.webCodecs.videoDecoderSupported, true);
+  assert.equal(webGpuProbe.webCodecs.h264Decode, true);
+  assert.equal(webGpuProbe.webCodecs.hardwareVideoDecodeSupported, true);
+  assert.equal(webGpuProbe.webCodecs.videoEncoderSupported, false);
+});
+
+test('17. Provider discovery separates static docs from live availability and enforces full 6-category billing transparency', () => {
+  const allowedStates = new Set<ProviderAvailabilityLabel>([
+    'Available and verified',
+    'Documentation verified, availability unknown',
+    'Requires manual configuration',
+    'Requires payment method',
+    'Paid',
+    'Temporarily unavailable',
+    'Unsupported',
+  ]);
+  const triStates = new Set(['Yes', 'No', 'Unknown']);
+
+  for (const entry of CLOUDBOOST_PROVIDER_CATALOG) {
+    assert.ok(allowedStates.has(entry.availability), `Invalid availability state on ${entry.id}`);
+    assert.match(entry.lastVerifiedDate, /^\d{4}-\d{2}-\d{2}$/);
+    assert.ok(entry.billing.category in PROVIDER_BILLING_CATEGORY_LABELS);
+    assert.equal(
+      entry.billing.categoryLabel,
+      PROVIDER_BILLING_CATEGORY_LABELS[entry.billing.category]
+    );
+    assert.ok(triStates.has(entry.billing.freeProcessingAvailable));
+    assert.ok(triStates.has(entry.billing.freeGpuAvailable));
+    assert.ok(triStates.has(entry.billing.freeCpuAvailable));
+    assert.ok(triStates.has(entry.billing.paymentMethodRequired));
+    assert.ok(triStates.has(entry.billing.billingAccountRequired));
+    assert.ok(entry.billing.trialOrPromoCredits === 'Yes' || entry.billing.trialOrPromoCredits === 'No');
+    assert.ok(entry.billing.automaticBillingRisk.length > 5);
+    assert.ok(entry.billing.usageQuotas.length > 5);
+    assert.ok(entry.billing.storageLimitations.length > 5);
+    assert.ok(entry.billing.bandwidthLimitations.length > 5);
+    assert.ok(entry.billing.suspensionAndAvailabilityConditions.length > 5);
+    assert.ok(entry.billing.officialDocsUrl.startsWith('https://'));
+    assert.match(entry.billing.lastVerifiedDate, /^\d{4}-\d{2}-\d{2}$/);
+
+    // Never advertise Oracle Cloud as guaranteed free for every user
+    const serialized = JSON.stringify(entry).toLowerCase();
+    assert.equal(serialized.includes('oracle cloud always free'), false);
+
+    // No external provider claims "Available and verified" statically before live verification
+    if (entry.id !== 'local_device') {
+      assert.notEqual(entry.availability, 'Available and verified');
+    }
+  }
+
+  // Paid VPS is Category D (never called free because software is MIT)
+  const vps = getProviderCatalogEntry('user_cloud_vps');
+  assert.equal(vps.billing.category, 'D');
+  assert.equal(vps.billing.freeProcessingAvailable, 'No');
+  assert.equal(vps.billing.paymentMethodRequired, 'Yes');
+  assert.equal(vps.billing.billingAccountRequired, 'Yes');
+  assert.equal(vps.requiresOfficialDashboardCheck, true);
+
+  // Workers Free API tier is NOT free video/GPU rendering
+  const workers = getProviderCatalogEntry('cloudflare_coordinator');
+  assert.equal(workers.billing.category, 'A');
+  assert.equal(workers.billing.freeProcessingAvailable, 'No');
+  assert.equal(workers.billing.freeGpuAvailable, 'No');
+  assert.equal(workers.billing.freeCpuAvailable, 'No');
+
+  // R2 is Category B (requires payment method)
+  const r2 = getProviderCatalogEntry('cloudflare_r2_storage');
+  assert.equal(r2.billing.category, 'B');
+  assert.equal(r2.availability, 'Requires payment method');
+  assert.equal(r2.billing.paymentMethodRequired, 'Yes');
+
+  // Live availability manager starts unverified for remote providers
+  const mgr = new CloudBoostProviderManager();
+  const initialLive = mgr.getLiveAvailability('self_hosted_frameforge');
+  assert.equal(initialLive.verifiedAt, null);
+  assert.equal(initialLive.status, 'Requires manual configuration');
+});
+
+test('18. Paid providers are NEVER selected or routed without explicit user approval in any mode', () => {
+  const paidVpsProvider: ConnectedProviderConfig = {
+    providerId: 'user_cloud_vps',
+    providerName: 'User-Provisioned Cloud VPS / Docker Host (Paid BYOC)',
+    category: 'user_owned_cloud',
+    endpointUrl: 'https://vps.example.com',
+    authMode: 'firebase_id_token',
+    connectedAt: Date.now(),
+    verifiedAt: Date.now(),
+    verifiedCapabilities: ['proxy_generation', 'final_rendering'],
+    isSameOrigin: false,
+    isPaidOptIn: true,
+    explicitPaidApproval: false,
+    billingCategory: 'D',
+    dataRetentionSummary: '6h TTL',
+  };
+
+  // Even in explicit user_owned_cloud mode with upload consent, missing explicitPaidApproval MUST block!
+  const blockedDecision = scheduleCloudBoostTask({
+    taskCategory: 'final_rendering',
+    mode: 'user_owned_cloud',
+    assessment: makeAssessment(),
+    connectedProvider: paidVpsProvider,
+    providerHealth: { status: 'healthy', latencyMs: 30, lastCheckedAt: Date.now(), message: 'OK' },
+    providerQuota: null,
+    hasUploadConsent: true,
+    explicitPaidApproval: false,
+    hasCachedProxy: false,
+    requiresLowLatencyInteractive: false,
+  });
+  assert.equal(blockedDecision.target, 'local');
+  assert.equal(blockedDecision.paidFallbackBlocked, true);
+  assert.equal(blockedDecision.requiresExplicitConsent, true);
+
+  // Automatic mode also blocks paid provider without explicit approval
+  const blockedAuto = scheduleCloudBoostTask({
+    taskCategory: 'final_rendering',
+    mode: 'automatic',
+    assessment: makeAssessment(),
+    connectedProvider: paidVpsProvider,
+    providerHealth: { status: 'healthy', latencyMs: 30, lastCheckedAt: Date.now(), message: 'OK' },
+    providerQuota: null,
+    hasUploadConsent: true,
+    explicitPaidApproval: false,
+    hasCachedProxy: false,
+    requiresLowLatencyInteractive: false,
+  });
+  assert.equal(blockedAuto.target, 'local');
+  assert.equal(blockedAuto.paidFallbackBlocked, true);
+
+  // Only after explicitPaidApproval=true AND upload consent does routing proceed
+  const approvedDecision = scheduleCloudBoostTask({
+    taskCategory: 'final_rendering',
+    mode: 'user_owned_cloud',
+    assessment: makeAssessment(),
+    connectedProvider: { ...paidVpsProvider, explicitPaidApproval: true },
+    providerHealth: { status: 'healthy', latencyMs: 30, lastCheckedAt: Date.now(), message: 'OK' },
+    providerQuota: null,
+    hasUploadConsent: true,
+    explicitPaidApproval: true,
+    hasCachedProxy: false,
+    requiresLowLatencyInteractive: false,
+  });
+  assert.equal(approvedDecision.target, 'user_owned_cloud');
+  assert.equal(approvedDecision.paidFallbackBlocked, false);
+});
+

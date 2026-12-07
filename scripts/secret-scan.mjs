@@ -71,13 +71,13 @@ const RULES = [
   },
   {
     name: 'Forbidden VITE_ client-exposed private secret variable',
-    regex: /\bVITE_(?:GEMINI_API_KEY|CLOUDFLARE_WORKER_SHARED_TOKEN|CLOUDFLARE_R2_SECRET_ACCESS_KEY|AI_BACKEND_ACCESS_TOKEN)\b/g,
+    regex: /\bVITE_(?:GEMINI_API_KEY|CLOUDFLARE_WORKER_SHARED_TOKEN|CLOUDFLARE_R2_SECRET_ACCESS_KEY|AI_BACKEND_ACCESS_TOKEN|ADMIN_API_TOKEN|FIREBASE_SERVICE_ACCOUNT_JSON)\b/g,
     ignorePaths: ['scripts/secret-scan.mjs', 'SECURITY.md', 'README.md'],
   },
   {
     name: 'Hardcoded private server secret assignment',
-    regex: /\b(?:GEMINI_API_KEY|CLOUDFLARE_WORKER_SHARED_TOKEN|CLOUDFLARE_R2_SECRET_ACCESS_KEY|AI_BACKEND_ACCESS_TOKEN)\s*[:=]\s*["']?(?!your_|replace_|example|placeholder|process\.env)[A-Za-z0-9_\-.[\]]{16,}["']?/g,
-    ignorePaths: ['.env.example', 'scripts/secret-scan.mjs', 'src/server/securityMiddleware.test.ts'],
+    regex: /\b(?:GEMINI_API_KEY|CLOUDFLARE_WORKER_SHARED_TOKEN|CLOUDFLARE_R2_SECRET_ACCESS_KEY|AI_BACKEND_ACCESS_TOKEN|ADMIN_API_TOKEN)\s*[:=]\s*["']?(?!your_|replace_|example|placeholder|process\.env)[A-Za-z0-9_\-.[\]]{16,}["']?/g,
+    ignorePaths: ['.env.example', 'scripts/secret-scan.mjs', 'src/server/securityMiddleware.test.ts', 'src/server/firebaseAuth.test.ts'],
   },
 ];
 

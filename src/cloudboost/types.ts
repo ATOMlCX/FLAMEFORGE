@@ -5,18 +5,69 @@
  * configuration objects, Firestore metadata, or project export payloads.
  */
 
+import type { GpuAccelerationState } from './hardwareDetection';
+
 export type CloudBoostDevicePerformanceLabel =
   | 'High performance'
   | 'Medium performance'
   | 'Low performance'
   | 'Unknown capability';
 
+/**
+ * Explicit 7-state availability model separating static documentation
+ * from real live provider verification.
+ */
 export type ProviderAvailabilityLabel =
-  | 'Available'
-  | 'Experimental'
+  | 'Available and verified'
+  | 'Documentation verified, availability unknown'
   | 'Requires manual configuration'
-  | 'Unavailable'
+  | 'Requires payment method'
+  | 'Paid'
+  | 'Temporarily unavailable'
   | 'Unsupported';
+
+export type TriState = 'Yes' | 'No' | 'Unknown';
+
+/**
+ * 6-category provider billing classification (A–F).
+ */
+export type ProviderBillingCategory = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
+
+export const PROVIDER_BILLING_CATEGORY_LABELS: Record<ProviderBillingCategory, string> = {
+  A: 'Genuinely free within documented limits',
+  B: 'Free but requires a payment method',
+  C: 'Promotional credits or temporary trial',
+  D: 'Paid service',
+  E: 'User-owned hardware with no provider compute charges',
+  F: 'Unknown or unverified',
+};
+
+export interface ProviderBillingTransparency {
+  category: ProviderBillingCategory;
+  categoryLabel: string;
+  freeProcessingAvailable: TriState;
+  freeGpuAvailable: TriState;
+  freeCpuAvailable: TriState;
+  paymentMethodRequired: TriState;
+  billingAccountRequired: TriState;
+  trialOrPromoCredits: 'Yes' | 'No';
+  automaticBillingRisk: string;
+  usageQuotas: string;
+  storageLimitations: string;
+  bandwidthLimitations: string;
+  suspensionAndAvailabilityConditions: string;
+  officialDocsUrl: string;
+  lastVerifiedDate: string; // YYYY-MM-DD
+}
+
+export interface ProviderLiveAvailabilitySnapshot {
+  providerId: CloudBoostProviderId;
+  status: ProviderAvailabilityLabel;
+  verifiedAt: number | null;
+  verifiedCapabilities: CloudBoostTaskCategory[];
+  detail: string;
+  requiresOfficialDashboardCheck: boolean;
+}
 
 export type ProviderConnectionCategory =
   | 'user_owned_cloud'
@@ -137,7 +188,12 @@ export interface ProviderCatalogEntry {
   id: CloudBoostProviderId;
   name: string;
   category: ProviderConnectionCategory;
+  /** Documented baseline availability — live verification status is tracked separately */
   availability: ProviderAvailabilityLabel;
+  liveVerificationSupported: boolean;
+  requiresOfficialDashboardCheck: boolean;
+  dashboardCheckNotice: string;
+  lastVerifiedDate: string; // YYYY-MM-DD
   officialWebsite: string;
   docsUrl: string;
   summary: string;
@@ -149,6 +205,7 @@ export interface ProviderCatalogEntry {
   quotasAndRestrictions: string;
   billingRequirement: string;
   isPaidOrOptInBilling: boolean;
+  billing: ProviderBillingTransparency;
   authenticationRequirement: string;
   dataRetentionPolicy: string;
   supportsMobileSetup: boolean;
@@ -171,13 +228,19 @@ export interface ConnectedProviderConfig {
   verifiedCapabilities: CloudBoostTaskCategory[];
   isSameOrigin: boolean;
   isPaidOptIn: boolean;
+  /** Must be explicitly approved by the user before any paid/billing-required provider is used */
+  explicitPaidApproval?: boolean;
+  billingCategory?: ProviderBillingCategory;
   dataRetentionSummary: string;
 }
 
 export interface ProviderResourceInfo {
   cpuAvailable: boolean;
   gpuAvailable: boolean;
+  gpuAccelerationState?: GpuAccelerationState;
   gpuLabel: string;
+  webCodecsAvailable?: boolean;
+  videoDecoderSupported?: boolean;
   ffmpegAvailable: boolean;
   maxConcurrentJobs: number;
   tempFileTtlHours: number | null;
@@ -215,6 +278,7 @@ export interface ProviderVerificationResult {
   providerId: CloudBoostProviderId;
   endpointUrl: string;
   latencyMs: number;
+  liveAvailability?: ProviderAvailabilityLabel;
   checks: VerificationCheckItem[];
   capabilities: CloudBoostTaskCategory[];
   resources: ProviderResourceInfo;
@@ -262,7 +326,7 @@ export interface CloudBoostAdapterAuthInput {
 }
 
 /**
- * Common provider-independent adapter contract (Spec Section 3).
+ * Common provider-independent adapter contract.
  * Any future compute provider can implement this interface without changing the editor engine.
  */
 export interface CloudBoostProviderAdapter {
@@ -315,6 +379,7 @@ export interface CloudBoostWizardDraft {
   selectedProviderId: CloudBoostProviderId;
   endpointUrl: string;
   authMode: ConnectedProviderConfig['authMode'];
+  explicitPaidApproval?: boolean;
   pausedAt: number | null;
 }
 
@@ -334,6 +399,8 @@ export interface CloudBoostScheduleInput {
   providerHealth: ProviderHealthReport | null;
   providerQuota: ProviderQuotaInfo | null;
   hasUploadConsent: boolean;
+  /** Explicit user approval to use a paid / billing-required resource (Categories B/C/D) */
+  explicitPaidApproval?: boolean;
   hasCachedProxy: boolean;
   requiresLowLatencyInteractive: boolean;
 }

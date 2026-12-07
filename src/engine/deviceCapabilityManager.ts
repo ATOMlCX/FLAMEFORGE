@@ -10,6 +10,7 @@ import type {
   WebCodecsSupport,
 } from '../types/hybrid';
 import { classifyDeviceTier, computeLocalSuitabilityScore } from './hybridDecision';
+import { detectBrowserHardwareCapabilities } from '../cloudboost/hardwareDetection';
 
 function detectDeviceClass(): { deviceClass: DeviceClass; isTouchDevice: boolean; userAgentSummary: string } {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') {
@@ -55,145 +56,8 @@ function detectDeviceClass(): { deviceClass: DeviceClass; isTouchDevice: boolean
   };
 }
 
-function inspectGpuCapabilities(): GpuInfo {
-  if (typeof document === 'undefined') {
-    return { webgl2: false, renderer: null, vendor: null, isSoftwareRenderer: false };
-  }
-  try {
-    const canvas = document.createElement('canvas');
-    const gl2 = canvas.getContext('webgl2');
-    const gl = gl2 || canvas.getContext('webgl');
-    if (!gl) {
-      return { webgl2: false, renderer: null, vendor: null, isSoftwareRenderer: false };
-    }
-    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
-    const renderer = debugInfo
-      ? String(gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL) || '')
-      : String(gl.getParameter(gl.RENDERER) || '');
-    const vendor = debugInfo
-      ? String(gl.getParameter(debugInfo.UNMASKED_VENDOR_WEBGL) || '')
-      : String(gl.getParameter(gl.VENDOR) || '');
-
-    const isSoftwareRenderer = /swiftshader|llvmpipe|software|mesa offscreen|basic render/i.test(renderer);
-
-    // Release WebGL context immediately to avoid leaking GPU contexts
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-
-    return {
-      webgl2: Boolean(gl2),
-      renderer: renderer || null,
-      vendor: vendor || null,
-      isSoftwareRenderer,
-    };
-  } catch {
-    return { webgl2: false, renderer: null, vendor: null, isSoftwareRenderer: false };
-  }
-}
-
-async function probeWebCodecs(): Promise<WebCodecsSupport> {
-  const win = typeof window !== 'undefined' ? (window as unknown as Record<string, unknown>) : {};
-  const VideoEncoderCtor = win.VideoEncoder as
-    | { isConfigSupported?: (cfg: Record<string, unknown>) => Promise<{ supported?: boolean }> }
-    | undefined;
-  const VideoDecoderCtor = win.VideoDecoder as
-    | { isConfigSupported?: (cfg: Record<string, unknown>) => Promise<{ supported?: boolean }> }
-    | undefined;
-  const AudioEncoderCtor = win.AudioEncoder as
-    | { isConfigSupported?: (cfg: Record<string, unknown>) => Promise<{ supported?: boolean }> }
-    | undefined;
-
-  if (!VideoEncoderCtor?.isConfigSupported && !VideoDecoderCtor?.isConfigSupported) {
-    return {
-      supported: false,
-      h264Encode: false,
-      h264HardwareEncode: false,
-      vp9Encode: false,
-      h264Decode: false,
-      vp9Decode: false,
-      hardwareDecode: false,
-      aacEncode: false,
-    };
-  }
-
-  const safeCheck = async (
-    ctor: { isConfigSupported?: (cfg: Record<string, unknown>) => Promise<{ supported?: boolean }> } | undefined,
-    cfg: Record<string, unknown>
-  ): Promise<boolean> => {
-    if (!ctor?.isConfigSupported) return false;
-    try {
-      const res = await ctor.isConfigSupported(cfg);
-      return Boolean(res?.supported);
-    } catch {
-      return false;
-    }
-  };
-
-  const [
-    h264Encode,
-    h264HardwareEncode,
-    vp9Encode,
-    h264Decode,
-    vp9Decode,
-    hardwareDecode,
-    aacEncode,
-  ] = await Promise.all([
-    safeCheck(VideoEncoderCtor, {
-      codec: 'avc1.42001E',
-      width: 1280,
-      height: 720,
-      bitrate: 3_000_000,
-      framerate: 30,
-    }),
-    safeCheck(VideoEncoderCtor, {
-      codec: 'avc1.42001E',
-      width: 1280,
-      height: 720,
-      bitrate: 3_000_000,
-      framerate: 30,
-      hardwareAcceleration: 'prefer-hardware',
-    }),
-    safeCheck(VideoEncoderCtor, {
-      codec: 'vp09.00.10.08',
-      width: 1280,
-      height: 720,
-      bitrate: 3_000_000,
-      framerate: 30,
-    }),
-    safeCheck(VideoDecoderCtor, {
-      codec: 'avc1.42001E',
-      codedWidth: 1280,
-      codedHeight: 720,
-    }),
-    safeCheck(VideoDecoderCtor, {
-      codec: 'vp09.00.10.08',
-      codedWidth: 1280,
-      codedHeight: 720,
-    }),
-    safeCheck(VideoDecoderCtor, {
-      codec: 'avc1.42001E',
-      codedWidth: 1280,
-      codedHeight: 720,
-      hardwareAcceleration: 'prefer-hardware',
-    }),
-    safeCheck(AudioEncoderCtor, {
-      codec: 'mp4a.40.2',
-      sampleRate: 48000,
-      numberOfChannels: 2,
-      bitrate: 128000,
-    }),
-  ]);
-
-  return {
-    supported: true,
-    h264Encode,
-    h264HardwareEncode,
-    vp9Encode,
-    h264Decode,
-    vp9Decode,
-    hardwareDecode,
-    aacEncode,
-  };
-}
+// GPU, WebGL, WebGPU, and WebCodecs probing is delegated to src/cloudboost/hardwareDetection.ts
+// so capability reporting stays consistent and honest across DeviceCapabilityManager and CloudBoost adapters.
 
 function probeMediaRecorderCodecs(): { supported: boolean; codecs: string[] } {
   if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
@@ -491,14 +355,38 @@ export class DeviceCapabilityManager {
 
   private async runInspection(): Promise<DeviceCapabilitiesReport> {
     const { deviceClass, isTouchDevice, userAgentSummary } = detectDeviceClass();
-    const gpu = inspectGpuCapabilities();
     const mediaRec = probeMediaRecorderCodecs();
 
-    const [webCodecs, storage, benchmark] = await Promise.all([
-      probeWebCodecs(),
+    const [hardware, storage, benchmark] = await Promise.all([
+      detectBrowserHardwareCapabilities(),
       inspectStorageEstimate(),
       runLightweightBenchmark(),
     ]);
+
+    const gpu: GpuInfo = {
+      webgl2: hardware.webgl2Available,
+      webglAvailable: hardware.webglAvailable,
+      webgpuAvailable: hardware.webgpuAvailable,
+      webgpuAdapterDescription: hardware.webgpuAdapterDescription,
+      renderer: hardware.renderer,
+      vendor: hardware.vendor,
+      isSoftwareRenderer: hardware.isSoftwareRenderer,
+      isRendererMasked: hardware.isRendererMasked,
+      accelerationState: hardware.accelerationState,
+      accelerationLabel: hardware.accelerationLabel,
+      caveatNote: hardware.caveatNote,
+    };
+
+    const webCodecs: WebCodecsSupport = {
+      supported: hardware.webCodecs.webCodecsAvailable,
+      h264Encode: hardware.webCodecs.h264Encode,
+      h264HardwareEncode: hardware.webCodecs.h264HardwareEncode,
+      vp9Encode: hardware.webCodecs.vp9Encode,
+      h264Decode: hardware.webCodecs.h264Decode,
+      vp9Decode: hardware.webCodecs.vp9Decode,
+      hardwareDecode: hardware.webCodecs.hardwareVideoDecodeSupported,
+      aacEncode: hardware.webCodecs.aacEncode,
+    };
 
     const navAny = typeof navigator !== 'undefined'
       ? (navigator as Navigator & { deviceMemory?: number })
