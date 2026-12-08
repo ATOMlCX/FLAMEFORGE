@@ -20,7 +20,10 @@ import { canUploadToProvider } from '../cloudboost/providerManager';
 import { evaluateProjectWorkload, resolveHybridProcessingMode } from '../engine/hybridDecision';
 import { processingOrchestrator, type RunningJobHandle } from '../engine/processingOrchestrator';
 import { runExportBenchmark, type LocalExportPipelinePreference } from '../engine/localRenderEngine';
-import type { ExportBenchmarkComparison } from '../engine/webCodecsExport';
+import {
+  evaluateLongExportAdvisory,
+  type ExportBenchmarkComparison,
+} from '../engine/webCodecsExport';
 import type { AspectRatioKey, ExportSettings } from '../types/project';
 import type { OrchestratedJob, ResolvedProcessingMode } from '../types/hybrid';
 
@@ -135,6 +138,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
     return count;
   }, [project.clips, mediaAssets, mediaBlobs]);
 
+  const longExportAdvisory = useMemo(
+    () =>
+      evaluateLongExportAdvisory(
+        timelineDurationSec,
+        settings,
+        deviceCapabilities?.deviceTier ?? 'MEDIUM'
+      ),
+    [timelineDurationSec, settings, deviceCapabilities?.deviceTier]
+  );
+
   if (!open) return null;
 
   const isRendering = Boolean(
@@ -233,7 +246,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
             ? 'Free cloud cap reached — completed via Local Device Fallback (₹0 cost)'
             : finalJob.target === 'local'
               ? finalJob.exportPipeline === 'webcodecs-mp4'
-                ? 'WebCodecs MP4 export verified and ready to download'
+                ? 'WebCodecs MP4 container structure verified and ready to download'
                 : 'Local export verified and ready to download'
               : 'Limited-Free-Cloud FFmpeg export verified with ffprobe'
         );
@@ -393,6 +406,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
                     </button>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {activeTarget === 'local' && longExportAdvisory.shouldWarn && longExportAdvisory.message && (
+              <div
+                data-testid="long-export-advisory"
+                className="flex items-start gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-200"
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>{longExportAdvisory.message}</span>
               </div>
             )}
 
@@ -717,7 +740,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
                       {job.verifiedMeta.verificationMethod === 'ffprobe'
                         ? 'Cloud Export Verified with ffprobe'
                         : job.exportPipeline === 'webcodecs-mp4'
-                          ? 'Offline WebCodecs MP4 Export Verified'
+                          ? 'Offline WebCodecs MP4 Container Structure Verified'
                           : 'Local Export Verified on Device'}
                     </span>
                   </div>

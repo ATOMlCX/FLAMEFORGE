@@ -458,45 +458,59 @@ pub struct ProjectData {
 fn default_one() -> f64 {
     1.0
 }
+
 fn default_hundred() -> f64 {
     100.0
 }
+
 fn default_true() -> bool {
     true
 }
+
 fn default_track_height() -> f64 {
     54.0
 }
+
 fn default_fps() -> f64 {
     30.0
 }
+
 fn default_width() -> u32 {
     1920
 }
+
 fn default_height() -> u32 {
     1080
 }
+
 fn default_fit_mode() -> String {
     "contain".to_string()
 }
+
 fn default_blend_mode() -> String {
     "normal".to_string()
 }
+
 fn default_mask() -> String {
     "none".to_string()
 }
+
 fn default_none_str() -> String {
     "none".to_string()
 }
+
 fn default_linear() -> String {
     "linear".to_string()
 }
+
 fn default_aspect_ratio() -> String {
     "16:9".to_string()
 }
+
 fn default_preview_quality() -> String {
     "adaptive".to_string()
 }
+
 fn default_bg() -> String {
     "#000000".to_string()
 }

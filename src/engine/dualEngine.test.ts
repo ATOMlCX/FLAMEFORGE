@@ -255,25 +255,36 @@ test('RustEngineBridge verifies round-trip self-test, tracks executed ops, rejec
   assert.equal(rejected.verifiedSelfTest, false);
 });
 
-test('Shared Effect Compatibility Registry preserves all project effects without modification on engine switch', () => {
+test('Shared Effect Compatibility Registry separates Rust schema recognition from rendering support and preserves all effects', () => {
   assert.ok(EFFECT_REGISTRY.length >= 60);
   for (const entry of EFFECT_REGISTRY) {
     assert.ok(entry.compatibility, `Missing compatibility metadata on ${entry.id}`);
     assert.equal(entry.compatibility!.version, 1);
-    assert.ok(entry.compatibility!.supportedEngines.includes('ts-pro'));
+    assert.deepEqual(entry.compatibility!.supportedEngines, ['ts-pro']);
     assert.equal(entry.compatibility!.previewSupport.tsPro, true);
+    assert.equal(entry.compatibility!.previewSupport.rustLite, false);
+    assert.equal(entry.compatibility!.exportSupport.rustLite, false);
   }
 
   const project = createInitialProject('Cross-Engine Project');
   project.clips = [makeSampleClip('c_fx')];
   const snapshotBefore = JSON.stringify(project);
 
-  const report = checkProjectEffectCompatibility(project, 'rust-wasm');
-  assert.equal(report.totalEffects, 5); // 2 effects + 2 transitions + 1 audio effect
-  assert.equal(report.nativelySupportedCount, 2); // film_grain + fade
-  assert.equal(report.fallbackToTsProCount, 3); // halftone + glitch + studio_voice -> TS Pro fallback
-  assert.equal(report.preservedWithoutModification, true);
+  // On Rust targets: film_grain + fade are schema-recognized, but ZERO effects render in Rust yet -> all 5 render via TS Pro
+  const rustReport = checkProjectEffectCompatibility(project, 'rust-wasm');
+  assert.equal(rustReport.totalEffects, 5); // 2 effects + 2 transitions + 1 audio effect
+  assert.equal(rustReport.schemaRecognizedCount, 2); // film_grain + fade descriptors recognized
+  assert.equal(rustReport.nativelySupportedCount, 0); // No Rust pixel/DSP renderer yet
+  assert.equal(rustReport.fallbackToTsProCount, 5); // All 5 fall back to TS Pro rendering
+  assert.equal(rustReport.preservedWithoutModification, true);
   assert.equal(JSON.stringify(project), snapshotBefore);
+
+  // On TS Pro: all 5 effects render natively
+  const tsReport = checkProjectEffectCompatibility(project, 'ts-pro');
+  assert.equal(tsReport.totalEffects, 5);
+  assert.equal(tsReport.nativelySupportedCount, 5);
+  assert.equal(tsReport.fallbackToTsProCount, 0);
+  assert.equal(tsReport.preservedWithoutModification, true);
 });
 
 test('runDualEngineBenchmark returns real local measurements without mutating project state', async () => {

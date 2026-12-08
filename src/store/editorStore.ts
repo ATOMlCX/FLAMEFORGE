@@ -115,6 +115,14 @@ import {
   type RustBridgeStatus,
   rustEngineBridge,
 } from '../engine/rustBridge';
+import {
+  insertRippleHybrid,
+  overwriteClipHybrid,
+  rippleDeleteHybrid,
+  shouldUseRustForTimelineOp,
+  splitClipHybrid,
+  trimClipHybrid,
+} from '../engine/hybridTimelineOps';
 
 export type LeftSidebarTab =
   | 'media'
@@ -474,6 +482,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
   let lastCoalesceKey: string | null = null;
   let lastCoalesceTs = 0;
+  let trimRequestSeq = 0;
 
   const commitProject = (
     updater: (prev: ProjectData) => ProjectData,
@@ -974,13 +983,13 @@ export const useEditorStore = create<EditorState>((set, get) => {
         get().showToast(
           'info',
           rustStatus.available && rustStatus.verifiedSelfTest
-            ? `Lite Low-Memory Mode active (tighter RAM caps; ${rustStatus.target} bridge verified, live editing remains TypeScript Pro).`
+            ? `Lite Low-Memory Mode active (tighter RAM caps; ${rustStatus.target} active for timeline math, compositing & effects remain TypeScript Pro).`
             : 'Lite Low-Memory Mode active — Rust unavailable, using TypeScript Pro fallback with tighter cache & concurrency limits.'
         );
       } else if (mode === 'pro') {
         get().showToast('info', 'Pro Mode active — prioritizing FrameForge Pro (TypeScript) capabilities.');
       } else {
-        get().showToast('info', 'Automatic Dual-Engine Mode active — using TypeScript Pro default with verified Rust bridge fallback.');
+        get().showToast('info', 'Automatic Dual-Engine Mode active — using TypeScript Pro default with verified Rust bridge when selected.');
       }
     },
 
@@ -2020,6 +2029,32 @@ export const useEditorStore = create<EditorState>((set, get) => {
         audio: createDefaultAudio(),
       };
 
+      const hybridCtx = {
+        preference: get().engineModePreference,
+        capabilities: get().deviceCapabilities,
+        clipCount: project.clips.length,
+      };
+
+      if ((editMode === 'insert' || editMode === 'overwrite') && shouldUseRustForTimelineOp(hybridCtx)) {
+        const snapshotClips = project.clips;
+        const snapshotFps = project.fps;
+        const opPromise =
+          editMode === 'insert'
+            ? insertRippleHybrid(snapshotClips, newClip, snapshotFps, hybridCtx)
+            : overwriteClipHybrid(snapshotClips, newClip, snapshotFps, hybridCtx);
+        void opPromise.then((exec) => {
+          commitProject((p) => {
+            const nextBeats =
+              p.beatMarkers.length === 0 && asset.beatMarkers && asset.beatMarkers.length > 0
+                ? asset.beatMarkers.map((b) => Number((b + clipStart).toFixed(3)))
+                : p.beatMarkers;
+            return { ...p, clips: exec.result, beatMarkers: nextBeats };
+          });
+          set({ selectedClipIds: [newClip.id], rustBridgeStatus: rustEngineBridge.getStatus() });
+        });
+        return;
+      }
+
       commitProject((p) => {
         let nextClips: TimelineClip[];
         if (editMode === 'insert') {
@@ -2230,13 +2265,36 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
 
     trimClip: (clipId, edge, newTime) => {
-      const { project, mediaAssets } = get();
+      const { project, mediaAssets, engineModePreference, deviceCapabilities } = get();
       const clip = project.clips.find((c) => c.id === clipId);
       if (!clip) return;
       const track = project.tracks.find((t) => t.id === clip.trackId);
       if (track?.locked) return;
 
       const media = clip.mediaId ? mediaAssets.find((m) => m.id === clip.mediaId) : undefined;
+      const hybridCtx = {
+        preference: engineModePreference,
+        capabilities: deviceCapabilities,
+        clipCount: project.clips.length,
+      };
+
+      if (shouldUseRustForTimelineOp(hybridCtx)) {
+        const reqSeq = ++trimRequestSeq;
+        void trimClipHybrid(clip, edge, newTime, project.fps, media?.duration, hybridCtx).then((exec) => {
+          if (reqSeq !== trimRequestSeq) return;
+          commitProject(
+            (p) => ({
+              ...p,
+              clips: p.clips.map((c) => (c.id === clipId ? exec.result : c)),
+            }),
+            true,
+            `trim:${clipId}:${edge}`
+          );
+          set({ rustBridgeStatus: rustEngineBridge.getStatus() });
+        });
+        return;
+      }
+
       const trimmed = trimClipBounds(clip, edge, newTime, project.fps, media?.duration);
 
       commitProject(
@@ -2250,11 +2308,53 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
 
     splitSelectedAtPlayhead: () => {
-      const { project, selectedClipIds, playheadTime } = get();
+      const { project, selectedClipIds, playheadTime, engineModePreference, deviceCapabilities } = get();
       const candidates =
         selectedClipIds.length > 0
           ? project.clips.filter((c) => selectedClipIds.includes(c.id))
           : project.clips.filter((c) => playheadTime > c.startTime + 0.1 && playheadTime < c.startTime + c.duration - 0.1);
+
+      const hybridCtx = {
+        preference: engineModePreference,
+        capabilities: deviceCapabilities,
+        clipCount: project.clips.length,
+      };
+
+      if (shouldUseRustForTimelineOp(hybridCtx)) {
+        const snapshotClips = project.clips;
+        const snapshotTracks = project.tracks;
+        const snapshotFps = project.fps;
+        void (async () => {
+          let didSplit = false;
+          const newSelection: string[] = [];
+          const nextClips: TimelineClip[] = [];
+
+          for (const clip of snapshotClips) {
+            const track = snapshotTracks.find((t) => t.id === clip.trackId);
+            if (candidates.some((cand) => cand.id === clip.id) && !track?.locked) {
+              const newId = `clip_sp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+              const exec = await splitClipHybrid(clip, playheadTime, snapshotFps, newId, hybridCtx);
+              if (exec.result) {
+                nextClips.push(exec.result[0], exec.result[1]);
+                newSelection.push(exec.result[1].id);
+                didSplit = true;
+                continue;
+              }
+            }
+            nextClips.push(clip);
+          }
+
+          if (didSplit) {
+            commitProject((p) => ({ ...p, clips: nextClips }));
+            set({ selectedClipIds: newSelection, rustBridgeStatus: rustEngineBridge.getStatus() });
+            get().showToast('info', 'Split clip at playhead');
+          } else {
+            set({ rustBridgeStatus: rustEngineBridge.getStatus() });
+            get().showToast('info', 'Move the playhead inside a clip to split it');
+          }
+        })();
+        return;
+      }
 
       let didSplit = false;
       const newSelection: string[] = [];
@@ -2287,7 +2387,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
 
     deleteSelectedClips: () => {
-      const { selectedClipIds, rippleMode, project } = get();
+      const { selectedClipIds, rippleMode, project, engineModePreference, deviceCapabilities } = get();
       if (selectedClipIds.length === 0) return;
 
       const unlockedIds = selectedClipIds.filter((id) => {
@@ -2297,6 +2397,25 @@ export const useEditorStore = create<EditorState>((set, get) => {
         return !track?.locked;
       });
       if (unlockedIds.length === 0) return;
+
+      const hybridCtx = {
+        preference: engineModePreference,
+        capabilities: deviceCapabilities,
+        clipCount: project.clips.length,
+      };
+
+      if (rippleMode && shouldUseRustForTimelineOp(hybridCtx)) {
+        const snapshotClips = project.clips;
+        const snapshotFps = project.fps;
+        void rippleDeleteHybrid(snapshotClips, unlockedIds, snapshotFps, hybridCtx).then((exec) => {
+          commitProject((p) => ({
+            ...p,
+            clips: exec.result,
+          }));
+          set({ selectedClipIds: [], rustBridgeStatus: rustEngineBridge.getStatus() });
+        });
+        return;
+      }
 
       commitProject((p) => ({
         ...p,

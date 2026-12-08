@@ -1,0 +1,229 @@
+{
+  "schemaVersion": 1,
+  "tolerances": {
+    "timeSec": 1e-6,
+    "scalar": 1e-4,
+    "bezier": 1e-3
+  },
+  "snapToFrameCases": [
+    { "seconds": 1.01, "fps": 30, "expected": 1.0 },
+    { "seconds": 2.5, "fps": 24, "expected": 2.5 },
+    { "seconds": -3.2, "fps": 30, "expected": 0.0 },
+    { "seconds": 0.0167, "fps": 60, "expected": 0.016666666666666666 },
+    { "seconds": 10.015, "fps": 25, "expected": 10.0 },
+    { "seconds": 10.02, "fps": 25, "expected": 10.04 }
+  ],
+  "timecodeCases": [
+    { "seconds": 0, "fps": 30, "expected": "00:00:00:00" },
+    { "seconds": 65.5, "fps": 30, "expected": "00:01:05:15" },
+    { "seconds": 3661.25, "fps": 24, "expected": "01:01:01:06" },
+    { "seconds": -5, "fps": 30, "expected": "00:00:00:00" }
+  ],
+  "speedRampCases": [
+    { "preset": "none", "progress": 0.5, "expected": 1.0 },
+    { "preset": "hero_slow", "progress": 0.5, "expected": 0.35 },
+    { "preset": "hero_slow", "progress": 0.0, "expected": 1.8 },
+    { "preset": "ramp_in", "progress": 0.0, "expected": 0.4 },
+    { "preset": "ramp_in", "progress": 1.0, "expected": 1.8 },
+    { "preset": "ramp_out", "progress": 0.0, "expected": 1.8 },
+    { "preset": "ramp_out", "progress": 1.0, "expected": 0.4 },
+    { "preset": "pulse", "progress": 0.125, "expected": 1.4 }
+  ],
+  "splitCase": {
+    "fps": 30,
+    "splitTime": 2.5,
+    "newId": "clip_split_r",
+    "clip": {
+      "id": "clip_split_l",
+      "mediaId": "media_1",
+      "kind": "video",
+      "name": "SpeedClip.mp4",
+      "trackId": "trk_vid_1",
+      "startTime": 1.0,
+      "duration": 4.0,
+      "sourceIn": 2.0,
+      "sourceOut": 10.0,
+      "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1,
+        "cropTop": 0,
+        "cropRight": 0,
+        "cropBottom": 0,
+        "cropLeft": 0,
+        "fitMode": "contain",
+        "flipH": false,
+        "flipV": false,
+        "blendMode": "normal",
+        "mask": "none"
+      },
+      "speed": {
+        "rate": 2.0,
+        "reverse": false,
+        "freezeFrameAt": null,
+        "rampPreset": "none"
+      },
+      "color": {
+        "exposure": 0,
+        "brightness": 0,
+        "contrast": 0,
+        "saturation": 0,
+        "temperature": 0,
+        "tint": 0,
+        "highlights": 0,
+        "shadows": 0,
+        "whites": 0,
+        "blacks": 0,
+        "sharpness": 0,
+        "fade": 0,
+        "vignette": 0,
+        "hueShift": 0,
+        "rgbR": 0,
+        "rgbG": 0,
+        "rgbB": 0
+      },
+      "effects": [
+        {
+          "id": "fx_1",
+          "type": "film_grain",
+          "label": "Film Grain",
+          "intensity": 35,
+          "enabled": true,
+          "customFutureParam": "keep-me"
+        }
+      ],
+      "transitionIn": { "type": "fade", "duration": 0.4, "intensity": 80 },
+      "transitionOut": { "type": "dissolve", "duration": 0.4, "intensity": 80 },
+      "keyframes": [
+        { "id": "kf_0", "time": 0.5, "property": "opacity", "value": 0.4, "easing": "linear" },
+        { "id": "kf_1", "time": 3.0, "property": "opacity", "value": 1.0, "easing": "easeOut" }
+      ],
+      "audio": {
+        "volume": 1,
+        "pan": 0,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "muted": false,
+        "eqLow": 0,
+        "eqMid": 0,
+        "eqHigh": 0,
+        "noiseReduction": 0,
+        "audioEffect": "none"
+      }
+    },
+    "expected": {
+      "leftDuration": 1.5,
+      "leftSourceOut": 5.0,
+      "rightStartTime": 2.5,
+      "rightDuration": 2.5,
+      "rightSourceIn": 5.0,
+      "leftKeyframeCount": 1,
+      "rightKeyframeCount": 1,
+      "rightFirstKeyframeTime": 1.5
+    }
+  },
+  "trimCases": {
+    "fps": 30,
+    "leftEdgeClampSourceZero": {
+      "newTime": 0.0,
+      "expectedStartTime": 0.0,
+      "expectedDuration": 5.0,
+      "expectedSourceIn": 0.0
+    },
+    "rightEdgeMaxMediaClamp": {
+      "newTime": 12.0,
+      "maxMediaDuration": 7.0,
+      "expectedDuration": 2.5,
+      "expectedSourceOut": 7.0
+    }
+  },
+  "keyframeCases": {
+    "clip": {
+      "id": "clip_kf",
+      "mediaId": "media_kf",
+      "kind": "video",
+      "name": "Motion.mp4",
+      "trackId": "trk_vid_1",
+      "startTime": 0.0,
+      "duration": 4.0,
+      "sourceIn": 0.0,
+      "sourceOut": 4.0,
+      "transform": {
+        "x": 0,
+        "y": 0,
+        "scaleX": 1,
+        "scaleY": 1,
+        "rotation": 0,
+        "opacity": 1,
+        "cropTop": 0,
+        "cropRight": 0,
+        "cropBottom": 0,
+        "cropLeft": 0,
+        "fitMode": "contain",
+        "flipH": false,
+        "flipV": false,
+        "blendMode": "normal",
+        "mask": "none"
+      },
+      "speed": {
+        "rate": 1.0,
+        "reverse": false,
+        "freezeFrameAt": null,
+        "rampPreset": "none"
+      },
+      "color": {
+        "exposure": 0,
+        "brightness": 0,
+        "contrast": 0,
+        "saturation": 0,
+        "temperature": 0,
+        "tint": 0,
+        "highlights": 0,
+        "shadows": 0,
+        "whites": 0,
+        "blacks": 0,
+        "sharpness": 0,
+        "fade": 0,
+        "vignette": 0,
+        "hueShift": 0,
+        "rgbR": 0,
+        "rgbG": 0,
+        "rgbB": 0
+      },
+      "effects": [],
+      "transitionIn": null,
+      "transitionOut": null,
+      "keyframes": [
+        { "id": "k_x2", "time": 2.0, "property": "x", "value": 100.0, "easing": "linear" },
+        { "id": "k_x1", "time": 0.0, "property": "x", "value": 0.0, "easing": "bezier", "bezier": [0.25, 0.1, 0.25, 1.0] },
+        { "id": "k_y1", "time": 0.0, "property": "y", "value": 0.0, "easing": "easeIn" },
+        { "id": "k_y2", "time": 2.0, "property": "y", "value": 80.0, "easing": "linear" },
+        { "id": "k_rot1", "time": 0.0, "property": "rotation", "value": 0.0, "easing": "easeOut" },
+        { "id": "k_rot2", "time": 2.0, "property": "rotation", "value": 90.0, "easing": "linear" },
+        { "id": "k_op1", "time": 0.0, "property": "opacity", "value": 0.0, "easing": "easeInOut" },
+        { "id": "k_op2", "time": 2.0, "property": "opacity", "value": 1.0, "easing": "linear" }
+      ],
+      "audio": {
+        "volume": 1.5,
+        "pan": 0,
+        "fadeIn": 0,
+        "fadeOut": 0,
+        "muted": false,
+        "eqLow": 0,
+        "eqMid": 0,
+        "eqHigh": 0,
+        "noiseReduction": 0,
+        "audioEffect": "none"
+      }
+    },
+    "samples": [
+      { "localTime": -0.5, "x": 0.0, "y": 0.0, "rotation": 0.0, "opacity": 0.0 },
+      { "localTime": 1.0, "x": 80.2403, "y": 10.0, "rotation": 78.75, "opacity": 0.5 },
+      { "localTime": 0.5, "x": 40.8511, "y": 1.25, "rotation": 52.03125, "opacity": 0.0625 },
+      { "localTime": 3.0, "x": 100.0, "y": 80.0, "rotation": 90.0, "opacity": 1.0 }
+    ]
+  }
+}

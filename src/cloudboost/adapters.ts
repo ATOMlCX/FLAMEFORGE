@@ -8,6 +8,7 @@
  */
 
 import { buildApiAuthHeaders, resolveApiUrl } from '../platform/platformAdapter';
+import { getFirebaseIdToken } from '../storage/firebase';
 import { redactSecretsFromText, validateCloudBoostEndpointUrl } from './endpointSecurity';
 import {
   detectBrowserHardwareCapabilities,
@@ -30,8 +31,7 @@ import type {
 async function getBrowserFirebaseIdToken(): Promise<string | null> {
   if (typeof window === 'undefined') return null;
   try {
-    const mod = await import('../storage/firebase');
-    return await mod.getFirebaseIdToken();
+    return await getFirebaseIdToken();
   } catch {
     return null;
   }

@@ -27,15 +27,15 @@ pub fn compute_export_eta_seconds(
     Some(((remaining_frames * avg_ms_per_frame) / 1000.0).max(0.0))
 }
 
-pub fn is_static_frame_span(project: &ProjectData, prev_time_sec: f64, next_time_sec: f64) -> bool {
-    if prev_time_sec < 0.0 || next_time_sec <= prev_time_sec {
+pub fn is_static_frame_span(project: &ProjectData, prev_time: f64, next_time: f64) -> bool {
+    if prev_time < 0.0 || next_time <= prev_time {
         return false;
     }
 
     for clip in &project.clips {
         let clip_end = clip.start_time + clip.duration;
-        let prev_active = prev_time_sec >= clip.start_time && prev_time_sec < clip_end;
-        let next_active = next_time_sec >= clip.start_time && next_time_sec < clip_end;
+        let prev_active = prev_time >= clip.start_time && prev_time < clip_end;
+        let next_active = next_time >= clip.start_time && next_time < clip_end;
 
         if prev_active != next_active {
             return false;
@@ -78,8 +78,8 @@ pub fn is_static_frame_span(project: &ProjectData, prev_time_sec: f64, next_time
     }
 
     for cap in &project.captions {
-        let prev_cap = prev_time_sec >= cap.start_time && prev_time_sec <= cap.end_time;
-        let next_cap = next_time_sec >= cap.start_time && next_time_sec <= cap.end_time;
+        let prev_cap = prev_time >= cap.start_time && prev_time <= cap.end_time;
+        let next_cap = next_time >= cap.start_time && next_time <= cap.end_time;
         if prev_cap || next_cap {
             return false;
         }

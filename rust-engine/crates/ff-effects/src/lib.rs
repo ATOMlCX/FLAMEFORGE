@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub struct EffectCompatibilityEntry {
     pub id: String,
     pub version: u32,
+    pub schema_recognized: bool,
+    pub render_supported: bool,
     pub supported_engines: Vec<String>,
     pub fallback_behavior: String,
 }
@@ -80,6 +82,8 @@ pub fn analyze_rgba_rec709(rgba: &[u8]) -> Rec709Summary {
     }
 }
 
+/// Lists effect descriptors whose JSON schema is recognized and preserved by Rust.
+/// Pixel rendering for all effects currently executes in FrameForge Pro (`ts-pro`).
 pub fn list_rust_supported_effects() -> Vec<EffectCompatibilityEntry> {
     let ids = [
         "color_adjust:manual_grade",
@@ -95,11 +99,9 @@ pub fn list_rust_supported_effects() -> Vec<EffectCompatibilityEntry> {
         .map(|id| EffectCompatibilityEntry {
             id: (*id).to_string(),
             version: 1,
-            supported_engines: vec![
-                "ts-pro".to_string(),
-                "rust-native".to_string(),
-                "rust-wasm".to_string(),
-            ],
+            schema_recognized: true,
+            render_supported: false,
+            supported_engines: vec!["ts-pro".to_string()],
             fallback_behavior: "ts-pro-canvas".to_string(),
         })
         .collect()

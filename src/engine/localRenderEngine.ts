@@ -6,11 +6,15 @@ import {
 } from '../types/project';
 import type { DeviceTier, OrchestratedJob } from '../types/hybrid';
 import { renderFrameToCanvas } from './compositor';
-import { computeProjectDuration, computeSpeedRampMultiplier } from './timebase';
+import { sharedResourceManager } from './resourceManager';
+import { computeSpeedRampMultiplier } from './timebase';
 import {
   computeExportEtaSeconds,
+  getAudibleProjectClips,
   probeWebCodecsExportCapability,
   renderProjectWithWebCodecs,
+  resolveExportDurationSec,
+  WebCodecsAudioUnavailableError,
   type ExportBenchmarkComparison,
   type ExportBenchmarkMetrics,
 } from './webCodecsExport';
@@ -24,6 +28,10 @@ export interface LocalRenderOptions {
   mediaBlobs: Record<string, Blob>;
   deviceTier?: DeviceTier;
   localPipelineOverride?: LocalExportPipelinePreference;
+  /** Explicit cap used ONLY by short synthetic benchmark runs — never for user exports. */
+  maxBenchmarkDurationSec?: number;
+  /** Optional notice forwarded from automatic pipeline fallback. */
+  fallbackNotice?: string;
   signal: AbortSignal;
   onProgress: (patch: Partial<OrchestratedJob>) => void;
 }
@@ -64,15 +72,15 @@ function selectLocalMimeType(settings: ExportSettings): {
 
   const wantsMp4 = settings.format === 'mp4' || settings.format === 'mov';
   const mp4Candidates = [
-    { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', label: 'H.264 / AAC (Local HW)' },
-    { mime: 'video/mp4;codecs=avc1.42E01E', label: 'H.264 (Local)' },
-    { mime: 'video/mp4', label: 'MP4 (Local)' },
+    { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', label: 'H.264 / AAC (Browser MediaRecorder)' },
+    { mime: 'video/mp4;codecs=avc1.42E01E', label: 'H.264 (Browser MediaRecorder)' },
+    { mime: 'video/mp4', label: 'MP4 (Browser MediaRecorder)' },
   ];
   const webmCandidates = [
-    { mime: 'video/webm;codecs=vp9,opus', label: 'VP9 / Opus (Local)' },
-    { mime: 'video/webm;codecs=h264,opus', label: 'H.264 / Opus WebM (Local)' },
-    { mime: 'video/webm;codecs=vp8,opus', label: 'VP8 / Opus (Local)' },
-    { mime: 'video/webm', label: 'WebM (Local)' },
+    { mime: 'video/webm;codecs=vp9,opus', label: 'VP9 / Opus (Browser MediaRecorder)' },
+    { mime: 'video/webm;codecs=h264,opus', label: 'H.264 / Opus WebM (Browser MediaRecorder)' },
+    { mime: 'video/webm;codecs=vp8,opus', label: 'VP8 / Opus (Browser MediaRecorder)' },
+    { mime: 'video/webm', label: 'WebM (Browser MediaRecorder)' },
   ];
 
   const ordered = wantsMp4 ? [...mp4Candidates, ...webmCandidates] : [...webmCandidates, ...mp4Candidates];
@@ -217,6 +225,8 @@ export async function renderProjectLocally(options: LocalRenderOptions): Promise
   const outW = Math.max(128, Math.round(dims.width / 2) * 2);
   const outH = Math.max(128, Math.round(dims.height / 2) * 2);
 
+  let fallbackNotice = options.fallbackNotice;
+
   if (pref !== 'mediarecorder') {
     const cap = await probeWebCodecsExportCapability(options.settings, outW, outH);
     if (cap.supported) {
@@ -227,6 +237,7 @@ export async function renderProjectLocally(options: LocalRenderOptions): Promise
           mediaAssets: options.mediaAssets,
           mediaBlobs: options.mediaBlobs,
           deviceTier: options.deviceTier,
+          maxBenchmarkDurationSec: options.maxBenchmarkDurationSec,
           signal: options.signal,
           onProgress: options.onProgress,
         });
@@ -252,13 +263,22 @@ export async function renderProjectLocally(options: LocalRenderOptions): Promise
         if (pref === 'webcodecs') {
           throw err;
         }
-        const reason = err instanceof Error ? err.message : 'WebCodecs encoder failed';
+        const reason =
+          err instanceof WebCodecsAudioUnavailableError
+            ? 'Browser lacks WebCodecs AAC audio encoding — switched to MediaRecorder to preserve project audio.'
+            : err instanceof Error
+              ? err.message
+              : 'WebCodecs encoder failed';
+        fallbackNotice = `Automatic fallback to MediaRecorder: ${reason}`;
         options.onProgress({
           status: 'processing',
           progress: 5,
           exportPipeline: 'mediarecorder',
-          stage: 'WebCodecs unavailable — falling back to MediaRecorder',
-          notice: `Automatic fallback to MediaRecorder: ${reason}`,
+          stage:
+            err instanceof WebCodecsAudioUnavailableError
+              ? 'Switching to MediaRecorder to preserve audio'
+              : 'WebCodecs unavailable — falling back to MediaRecorder',
+          notice: fallbackNotice,
         });
       }
     } else if (pref === 'webcodecs') {
@@ -266,7 +286,7 @@ export async function renderProjectLocally(options: LocalRenderOptions): Promise
     }
   }
 
-  return renderProjectLocallyMediaRecorder(options);
+  return renderProjectLocallyMediaRecorder({ ...options, fallbackNotice });
 }
 
 /**
@@ -300,22 +320,22 @@ export async function renderProjectLocallyMediaRecorder(
   const outH = dims.height;
   const outFps = Math.max(15, Math.min(60, settings.fps || project.fps || 30));
 
-  const totalDuration = Math.max(
-    1,
-    Math.min(
-      600,
-      computeProjectDuration(
-        project.clips,
-        project.captions.map((c) => c.endTime)
-      )
-    )
-  );
+  const fullDuration = resolveExportDurationSec(project);
+  const totalDuration =
+    typeof options.maxBenchmarkDurationSec === 'number' && options.maxBenchmarkDurationSec > 0
+      ? Math.min(fullDuration, options.maxBenchmarkDurationSec)
+      : fullDuration;
+
+  // Release idle preview caches before local encoding to keep RAM headroom bounded
+  sharedResourceManager.releaseAllCaches();
+
+  const mergedInitialNotice = [options.fallbackNotice, codecChoice.notice].filter(Boolean).join(' ') || undefined;
 
   onProgress({
     status: 'processing',
     progress: 4,
     stage: 'Loading local media buffers on device',
-    notice: codecChoice.notice,
+    notice: mergedInitialNotice,
   });
 
   // Prepare isolated video/image elements in parallel so multi-clip local exports start faster
@@ -408,43 +428,58 @@ export async function renderProjectLocallyMediaRecorder(
     decoded: AudioBuffer;
   }> = [];
 
-  try {
-    const AudioCtxCtor =
-      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (AudioCtxCtor) {
-      audioCtx = new AudioCtxCtor();
-      audioDest = audioCtx.createMediaStreamDestination();
-
-      const trackMap = new Map(project.tracks.map((t) => [t.id, t]));
-      const anySolo = project.tracks.some((t) => t.solo);
-      const decodedCache = new Map<string, AudioBuffer>();
-
-      for (const clip of project.clips) {
-        if ((clip.kind !== 'audio' && clip.kind !== 'video') || !clip.mediaId) continue;
-        const track = trackMap.get(clip.trackId);
-        if (!track || track.muted || (anySolo && !track.solo) || clip.audio.muted || clip.audio.volume <= 0.001) {
-          continue;
+  const audibleClips = getAudibleProjectClips(project, mediaBlobs);
+  const hasExplicitAudioClips = audibleClips.some((c) => c.kind === 'audio');
+  if (audibleClips.length > 0) {
+    try {
+      const AudioCtxCtor =
+        window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtxCtor) {
+        if (hasExplicitAudioClips) {
+          throw new Error(
+            'Local audio export failed: this browser does not provide Web Audio API to mix audio tracks.'
+          );
         }
-        let decoded = decodedCache.get(clip.mediaId);
-        if (!decoded) {
-          const blob = mediaBlobs[clip.mediaId];
-          if (blob) {
-            try {
-              const ab = await blob.arrayBuffer();
-              decoded = await audioCtx.decodeAudioData(ab.slice(0));
-              decodedCache.set(clip.mediaId, decoded);
-            } catch {
-              // Video clip may not contain audio track; skip gracefully
+      } else {
+        audioCtx = new AudioCtxCtor();
+        audioDest = audioCtx.createMediaStreamDestination();
+
+        const decodedCache = new Map<string, AudioBuffer>();
+        for (const clip of audibleClips) {
+          if (!clip.mediaId) continue;
+          let decoded = decodedCache.get(clip.mediaId);
+          if (!decoded) {
+            const blob = mediaBlobs[clip.mediaId];
+            if (blob) {
+              try {
+                const ab = await blob.arrayBuffer();
+                decoded = await audioCtx.decodeAudioData(ab.slice(0));
+                decodedCache.set(clip.mediaId, decoded);
+              } catch (decodeErr) {
+                if (clip.kind === 'audio') {
+                  throw new Error(
+                    `Local audio export failed: could not decode audio clip "${clip.name}" (${decodeErr instanceof Error ? decodeErr.message : 'unsupported codec'}).`
+                  );
+                }
+                // Video clip may genuinely have no audio stream; skip gracefully
+              }
             }
           }
+          if (decoded) {
+            pendingAudioClips.push({ clip, decoded });
+          }
         }
-        if (decoded) {
-          pendingAudioClips.push({ clip, decoded });
-        }
+        decodedCache.clear();
       }
+    } catch (audioErr) {
+      if (audioCtx && audioCtx.state !== 'closed') {
+        void audioCtx.close().catch(() => {});
+      }
+      canvas.remove();
+      throw audioErr instanceof Error
+        ? audioErr
+        : new Error('Local audio export failed while preparing audio tracks.');
     }
-  } catch {
-    // Continue with video-only local export if Web Audio fails in restricted environment
   }
 
   const startScheduledAudio = () => {
@@ -754,7 +789,7 @@ export async function renderProjectLocallyMediaRecorder(
       videoCodecLabel: codecChoice.codecLabel,
       pipeline: 'mediarecorder',
       metrics,
-      notice: codecChoice.notice,
+      notice: mergedInitialNotice,
     };
   } finally {
     signal.removeEventListener('abort', onAbort);
@@ -778,18 +813,9 @@ export async function runExportBenchmark(params: {
   onStatus?: (message: string) => void;
 }): Promise<ExportBenchmarkComparison> {
   const { project, settings, mediaAssets, mediaBlobs, deviceTier, deviceSummary, signal, onStatus } = params;
-  const durationSec = Number(
-    Math.max(
-      1,
-      Math.min(
-        600,
-        computeProjectDuration(
-          project.clips,
-          project.captions.map((c) => c.endTime)
-        )
-      )
-    ).toFixed(2)
-  );
+  const fullDurationSec = resolveExportDurationSec(project);
+  // Benchmarks cap strictly at 4s so side-by-side testing stays responsive on long projects
+  const durationSec = Number(Math.min(4, fullDurationSec).toFixed(2));
 
   let webCodecsMetrics: ExportBenchmarkMetrics;
   onStatus?.('Running WebCodecs offline MP4 benchmark...');
@@ -800,6 +826,7 @@ export async function runExportBenchmark(params: {
       mediaAssets,
       mediaBlobs,
       deviceTier,
+      maxBenchmarkDurationSec: durationSec,
       signal,
       onProgress: (p) => {
         if (p.stage) onStatus?.(`WebCodecs: ${p.stage}`);
@@ -837,6 +864,7 @@ export async function runExportBenchmark(params: {
       mediaAssets,
       mediaBlobs,
       deviceTier,
+      maxBenchmarkDurationSec: durationSec,
       signal,
       onProgress: (p) => {
         if (p.stage) onStatus?.(`MediaRecorder: ${p.stage}`);

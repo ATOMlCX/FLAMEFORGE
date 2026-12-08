@@ -167,3 +167,98 @@ test('AdaptiveResourceManager keeps dynamic cache limits enforced on subsequent 
   await assert.rejects(queuedLow, /Deferred background task/i);
   unregister();
 });
+
+test('AdaptiveResourceManager cancels queued tasks mid-queue without hanging and switches Pro/Lite budgets safely', async () => {
+  const manager = new AdaptiveResourceManager(false);
+  manager.updateTelemetry({ jsHeapUsedMB: 200, jsHeapLimitMB: 1000 });
+  assert.equal(manager.getSnapshot().budget.maxConcurrentTasks, 3);
+
+  // Switch to Lite mode mid-session and confirm cache budget tightens without corrupting registered cache
+  const cache = new PreviewFrameCache<{ id: number; close: () => void }>(24);
+  let closed = 0;
+  for (let i = 0; i < 16; i++) {
+    cache.set(`k_${i}`, {
+      id: i,
+      close: () => {
+        closed += 1;
+      },
+    });
+  }
+  const unregister = manager.registerCache({
+    id: 'mode-switch-cache',
+    getSize: () => cache.size,
+    trimToLimit: (limit) => cache.setMaxEntries(limit),
+    clear: () => cache.clear(),
+  });
+
+  const liteSnap = manager.setLiteMode(true);
+  assert.equal(liteSnap.budget.maxFrameCacheEntries, 14);
+  assert.equal(cache.size, 14);
+  assert.equal(closed, 2);
+
+  // Occupy Lite concurrency slots (2) and cancel a 3rd queued task mid-queue
+  let releaseSlots!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseSlots = resolve;
+  });
+  const active1 = manager.runManagedTask({ priority: 'high', label: 'active-1', task: async () => gate });
+  const active2 = manager.runManagedTask({ priority: 'high', label: 'active-2', task: async () => gate });
+
+  const abortCtrl = new AbortController();
+  const cancelledQueued = manager.runManagedTask({
+    priority: 'normal',
+    label: 'queued-to-cancel',
+    signal: abortCtrl.signal,
+    task: async () => 'must-not-run',
+  });
+  const survivingQueued = manager.runManagedTask({
+    priority: 'normal',
+    label: 'queued-survivor',
+    task: async () => 'survived',
+  });
+
+  // Cancel mid-queue before active slots finish
+  abortCtrl.abort();
+  await assert.rejects(cancelledQueued, /Task cancelled/i);
+
+  releaseSlots();
+  await Promise.all([active1, active2]);
+  assert.equal(await survivingQueued, 'survived');
+
+  // Switch back to Pro mode
+  const proSnap = manager.setLiteMode(false);
+  assert.equal(proSnap.budget.maxConcurrentTasks, 3);
+  unregister();
+});
+
+test('Worker clients (mediaWorkerClient & ScopeAnalysisRunner) handle cancellation and dispose cleanly', async () => {
+  const { analyzePcmOffMainThread } = await import('./mediaWorkerClient');
+  const { ScopeAnalysisRunner } = await import('./scopesWorker');
+
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(
+    () => analyzePcmOffMainThread(new Float32Array(2048), 48000, 64, aborted.signal),
+    (err: unknown) => err instanceof DOMException && err.name === 'AbortError'
+  );
+
+  // Non-aborted analysis succeeds via sync fallback in Node.js (no Worker global)
+  const pcm = new Float32Array(4096);
+  for (let i = 0; i < pcm.length; i++) pcm[i] = Math.sin(i * 0.05) * 0.5;
+  const res = await analyzePcmOffMainThread(pcm, 48000, 32);
+  assert.equal(res.ranInWorker, false);
+  assert.equal(res.waveform.length, 32);
+
+  // ScopeAnalysisRunner disposes cleanly without hanging
+  const runner = new ScopeAnalysisRunner();
+  const fakeImageData = {
+    width: 4,
+    height: 4,
+    data: new Uint8ClampedArray(4 * 4 * 4).fill(128),
+  } as unknown as ImageData;
+  const analysis = await runner.analyze(fakeImageData);
+  assert.ok(analysis.sampledPixels > 0);
+  runner.dispose();
+  assert.equal(runner.isBusy, false);
+});
+

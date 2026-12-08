@@ -3,6 +3,7 @@
 
 use ff_core::{Keyframe, TimelineClip};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 pub const MIN_CLIP_DURATION: f64 = 0.1;
@@ -37,15 +38,36 @@ pub struct EvaluatedClipState {
     pub saturation: f64,
 }
 
+fn cmp_f64(a: f64, b: f64) -> Ordering {
+    a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+}
+
 pub fn snap_to_frame(seconds: f64, fps: f64) -> f64 {
-    let safe_fps = fps.max(1.0);
-    let clamped = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+    let safe_fps = if fps.is_finite() {
+        fps.max(1.0)
+    } else {
+        30.0
+    };
+    let clamped = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
     (clamped * safe_fps).round() / safe_fps
 }
 
 pub fn seconds_to_timecode(seconds: f64, fps: f64) -> String {
-    let safe_fps = fps.round().max(1.0) as u64;
-    let safe_seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+    let safe_fps_f = if fps.is_finite() {
+        fps.round().max(1.0)
+    } else {
+        30.0
+    };
+    let safe_fps = safe_fps_f as u64;
+    let safe_seconds = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
     let total_frames = (safe_seconds * (safe_fps as f64) + 1e-6).floor() as u64;
     let frames = total_frames % safe_fps;
     let total_sec = total_frames / safe_fps;
@@ -208,7 +230,8 @@ pub fn trim_clip_bounds(
             }
 
             let actual_delta = clamped_start - clip.start_time;
-            let next_duration = snap_to_frame(clip_end - clamped_start, fps).max(MIN_CLIP_DURATION);
+            let raw_dur = snap_to_frame(clip_end - clamped_start, fps);
+            let next_duration = raw_dur.max(MIN_CLIP_DURATION);
 
             let mut out = clip.clone();
             out.start_time = clamped_start;
@@ -282,11 +305,7 @@ pub fn ripple_delete_clips(
     }
 
     for (track_id, mut removed_clips) in deleted_by_track {
-        removed_clips.sort_by(|a, b| {
-            b.start_time
-                .partial_cmp(&a.start_time)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        removed_clips.sort_by(|a, b| cmp_f64(b.start_time, a.start_time));
         for removed in removed_clips {
             for clip in &mut remaining {
                 if clip.track_id == track_id
@@ -311,9 +330,8 @@ pub fn insert_clip_with_ripple(
         .iter()
         .map(|c| {
             let mut next = c.clone();
-            if next.track_id == new_clip.track_id
-                && next.start_time >= new_clip.start_time - 1e-4
-            {
+            let same_track = next.track_id == new_clip.track_id;
+            if same_track && next.start_time >= new_clip.start_time - 1e-4 {
                 next.start_time = snap_to_frame(next.start_time + new_clip.duration, fps);
             }
             next
@@ -467,6 +485,11 @@ pub fn evaluate_keyframes(
     local_time: f64,
     default_value: f64,
 ) -> f64 {
+    let safe_time = if local_time.is_finite() {
+        local_time
+    } else {
+        0.0
+    };
     let mut matching: Vec<&Keyframe> = keyframes
         .iter()
         .filter(|k| k.property == property)
@@ -475,25 +498,25 @@ pub fn evaluate_keyframes(
         return default_value;
     }
     if matching.len() > 1 {
-        matching.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
+        matching.sort_by(|a, b| cmp_f64(a.time, b.time));
     }
-    if matching.len() == 1 || local_time <= matching[0].time {
+    if matching.len() == 1 || safe_time <= matching[0].time {
         return matching[0].value;
     }
     let last = matching[matching.len() - 1];
-    if local_time >= last.time {
+    if safe_time >= last.time {
         return last.value;
     }
 
     for pair in matching.windows(2) {
         let a = pair[0];
         let b = pair[1];
-        if local_time >= a.time && local_time <= b.time {
+        if safe_time >= a.time && safe_time <= b.time {
             let span = b.time - a.time;
             if span <= 1e-6 {
                 return b.value;
             }
-            let raw_t = (local_time - a.time) / span;
+            let raw_t = (safe_time - a.time) / span;
             let eased_t = apply_easing(raw_t, &a.easing, a.bezier);
             return a.value + (b.value - a.value) * eased_t;
         }

@@ -33,7 +33,8 @@ pub fn validate_media_descriptor(media: &MediaDescriptor) -> EngineResult<()> {
         return Err(EngineError::InvalidArgument("invalid media duration".into()));
     }
     if media.width > 16384 || media.height > 16384 {
-        return Err(EngineError::ResourceLimit("media dimensions exceed 16K safety limit".into()));
+        let msg = "media dimensions exceed 16K safety limit".to_string();
+        return Err(EngineError::ResourceLimit(msg));
     }
     Ok(())
 }

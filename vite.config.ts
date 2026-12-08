@@ -46,6 +46,7 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/firebase-firestore-vendor*.js'],
           navigateFallbackDenylist: [/^\/api\//],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           runtimeCaching: [
@@ -69,6 +70,18 @@ export default defineConfig(() => {
                 expiration: {
                   maxEntries: 30,
                   maxAgeSeconds: 60 * 60 * 24 * 365,
+                },
+                cacheableResponse: { statuses: [0, 200] },
+              },
+            },
+            {
+              urlPattern: /\/wasm\/.*\.(?:js|wasm)$/i,
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'frameforge-rust-wasm',
+                expiration: {
+                  maxEntries: 8,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
                 },
                 cacheableResponse: { statuses: [0, 200] },
               },
@@ -99,6 +112,45 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id: string) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
+              return 'react-vendor';
+            }
+            if (id.includes('@firebase/firestore') || id.includes('/firebase/firestore')) {
+              return 'firebase-firestore-vendor';
+            }
+            if (
+              id.includes('@firebase/auth') ||
+              id.includes('/firebase/auth') ||
+              id.includes('@firebase/app') ||
+              id.includes('/firebase/app') ||
+              id.includes('@firebase/util') ||
+              id.includes('@firebase/logger') ||
+              id.includes('@firebase/component')
+            ) {
+              return 'firebase-auth-vendor';
+            }
+            if (id.includes('/lucide-react/')) {
+              return 'lucide-vendor';
+            }
+            if (id.includes('/dexie/')) {
+              return 'dexie-vendor';
+            }
+            if (id.includes('/motion/') || id.includes('/framer-motion/')) {
+              return 'motion-vendor';
+            }
+            if (id.includes('/mp4-muxer/')) {
+              return 'mp4-muxer-vendor';
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),

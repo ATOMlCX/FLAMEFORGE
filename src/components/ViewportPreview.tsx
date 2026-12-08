@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Maximize2,
@@ -17,8 +17,11 @@ import { computeProjectDuration, computeSpeedRampMultiplier, secondsToTimecode }
 import { evaluateClipAtLocalTime } from '../engine/keyframes';
 import { buildPreviewFrameCacheKey, PreviewFrameCache } from '../engine/frameCache';
 import { computePreviewFrameIntervalMs } from '../engine/mediaCodecSupport';
-import { VideoScopesPanel } from './VideoScopesPanel';
 import type { ScopeSourceMode } from '../engine/videoScopes';
+
+const VideoScopesPanel = React.lazy(() =>
+  import('./VideoScopesPanel').then((m) => ({ default: m.VideoScopesPanel }))
+);
 import {
   getPreviewDimensionsForResolution,
   normalizePreviewQuality,
@@ -922,13 +925,15 @@ export const ViewportPreview: React.FC = React.memo(() => {
 
       {/* Professional Broadcast Video Scopes Dock (real-pixel Rec.709 analysis) */}
       {scopesPanelOpen && (
-        <VideoScopesPanel
-          captureFrameData={captureScopeFrameData}
-          frameRevision={scopeFrameRevision}
-          deviceTier={deviceTier}
-          isMobile={isMobileDevice || (typeof window !== 'undefined' && window.innerWidth < 768)}
-          onClose={() => setScopesPanelOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <VideoScopesPanel
+            captureFrameData={captureScopeFrameData}
+            frameRevision={scopeFrameRevision}
+            deviceTier={deviceTier}
+            isMobile={isMobileDevice || (typeof window !== 'undefined' && window.innerWidth < 768)}
+            onClose={() => setScopesPanelOpen(false)}
+          />
+        </Suspense>
       )}
 
       {/* Transport Controls Bar */}

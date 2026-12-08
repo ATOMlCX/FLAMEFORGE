@@ -3,16 +3,16 @@
 //! for `wasm32-unknown-unknown` (`wasm-pack build --target web`).
 
 use ff_core::{
-    EngineCapabilities, EngineTarget, ProjectData, TimelineClip, ENGINE_PROTOCOL_VERSION,
-    ENGINE_SCHEMA_VERSION,
+    ENGINE_PROTOCOL_VERSION, ENGINE_SCHEMA_VERSION, EngineCapabilities, EngineTarget, ProjectData,
+    TimelineClip,
 };
 use ff_effects::analyze_rgba_rec709;
 use ff_export::is_static_frame_span;
 use ff_render::build_frame_render_plan;
 use ff_timeline::{
-    compute_project_duration, evaluate_clip_at_local_time, find_snap_time, insert_clip_with_ripple,
-    overwrite_clip_on_track, ripple_delete_clips, snap_to_frame, split_clip_at_time,
-    trim_clip_bounds, TrimEdge,
+    TrimEdge, compute_project_duration, evaluate_clip_at_local_time, find_snap_time,
+    insert_clip_with_ripple, overwrite_clip_on_track, ripple_delete_clips, snap_to_frame,
+    split_clip_at_time, trim_clip_bounds,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -144,60 +144,79 @@ pub fn ff_dispatch_timeline_json(payload_json: &str) -> Result<String, JsValue> 
             beat_markers,
             exclude_clip_ids,
             threshold_seconds,
-        } => serde_json::to_value(find_snap_time(
-            target_time,
-            &clips,
-            playhead_time,
-            &beat_markers,
-            &exclude_clip_ids,
-            threshold_seconds,
-        )),
+        } => {
+            let res = find_snap_time(
+                target_time,
+                &clips,
+                playhead_time,
+                &beat_markers,
+                &exclude_clip_ids,
+                threshold_seconds,
+            );
+            serde_json::to_value(res)
+        }
         WasmTimelineCommand::SplitClip {
             clip,
             split_time,
             fps,
             new_id,
-        } => serde_json::to_value(split_clip_at_time(&clip, split_time, fps, &new_id)),
+        } => {
+            let res = split_clip_at_time(&clip, split_time, fps, &new_id);
+            serde_json::to_value(res)
+        }
         WasmTimelineCommand::TrimClip {
             clip,
             edge,
             new_time,
             fps,
             max_media_duration,
-        } => serde_json::to_value(trim_clip_bounds(
-            &clip,
-            edge,
-            new_time,
-            fps,
-            max_media_duration,
-        )),
+        } => {
+            let res = trim_clip_bounds(&clip, edge, new_time, fps, max_media_duration);
+            serde_json::to_value(res)
+        }
         WasmTimelineCommand::RippleDelete {
             clips,
             clip_ids,
             fps,
-        } => serde_json::to_value(ripple_delete_clips(&clips, &clip_ids, fps)),
+        } => {
+            let res = ripple_delete_clips(&clips, &clip_ids, fps);
+            serde_json::to_value(res)
+        }
         WasmTimelineCommand::InsertRipple {
             clips,
             new_clip,
             fps,
-        } => serde_json::to_value(insert_clip_with_ripple(&clips, new_clip, fps)),
+        } => {
+            let res = insert_clip_with_ripple(&clips, new_clip, fps);
+            serde_json::to_value(res)
+        }
         WasmTimelineCommand::OverwriteClip {
             clips,
             new_clip,
             fps,
-        } => serde_json::to_value(overwrite_clip_on_track(&clips, new_clip, fps)),
+        } => {
+            let res = overwrite_clip_on_track(&clips, new_clip, fps);
+            serde_json::to_value(res)
+        }
         WasmTimelineCommand::EvaluateClip { clip, local_time } => {
-            serde_json::to_value(evaluate_clip_at_local_time(&clip, local_time))
+            let res = evaluate_clip_at_local_time(&clip, local_time);
+            serde_json::to_value(res)
         }
         WasmTimelineCommand::BuildFramePlan {
             project,
             playhead_time,
-        } => serde_json::to_value(build_frame_render_plan(&project, playhead_time)),
+        } => {
+            let res = build_frame_render_plan(&project, playhead_time);
+            serde_json::to_value(res)
+        }
         WasmTimelineCommand::DetectStaticSpan {
             project,
             prev_time_sec,
             next_time_sec,
-        } => serde_json::to_value(is_static_frame_span(&project, prev_time_sec, next_time_sec)),
+        } => {
+            let res = is_static_frame_span(&project, prev_time_sec, next_time_sec);
+            serde_json::to_value(res)
+        }
     }
     .map_err(|e| JsValue::from_str(&e.to_string()))?;
 

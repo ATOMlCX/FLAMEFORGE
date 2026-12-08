@@ -74,8 +74,10 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
-      - name: Check Rust formatting
-        run: cargo fmt --manifest-path rust-engine/Cargo.toml --all -- --check
+      - name: Check Rust formatting (rust-engine & src-tauri)
+        run: |
+          cargo fmt --manifest-path rust-engine/Cargo.toml --all -- --check
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 
       - name: Check FrameForge Lite Rust workspace compilation
         run: cargo check --manifest-path rust-engine/Cargo.toml --workspace
@@ -92,5 +94,52 @@ jobs:
       - name: Install wasm-pack
         uses: taiki-e/install-action@wasm-pack
 
-      - name: Build WebAssembly release package (ff-wasm)
-        run: wasm-pack build rust-engine/bindings/wasm --target web --release --out-dir /tmp/ff-wasm-pkg
+      - name: Setup Node.js & Bun for WASM + Vite asset verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build WebAssembly release package into public/wasm
+        run: npm run build:wasm
+
+      - name: Verify staged WASM assets in public/wasm
+        run: node scripts/verify-wasm-assets.mjs public/wasm
+
+      - name: Build production web bundle with WASM assets
+        run: npm run build:web
+
+      - name: Verify WASM assets exist in Vite production dist/wasm
+        run: npm run verify:wasm
+
+  tauri-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install Linux Tauri v2 system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Ensure frontendDist exists for tauri::generate_context!()
+        run: |
+          mkdir -p dist
+          printf '<!doctype html><html><body></body></html>\n' > dist/index.html
+
+      - name: Check Tauri desktop Rust shell compilation (src-tauri)
+        run: cargo check --manifest-path src-tauri/Cargo.toml
+
+      - name: Run Clippy on Tauri desktop shell (deny warnings)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

@@ -89,6 +89,9 @@ export type EffectFallbackBehavior =
 
 export interface EffectEngineCompatibility {
   version: number;
+  /** True when Rust JSON schema recognizes the effect descriptor and preserves its parameters. */
+  schemaRecognizedByRust: boolean;
+  /** Engines with verified rendering/DSP execution for this effect (never includes metadata-only engines). */
   supportedEngines: Array<'ts-pro' | 'rust-native' | 'rust-wasm'>;
   previewSupport: {
     tsPro: boolean;
@@ -803,15 +806,16 @@ const RUST_DESCRIPTOR_READY_IDS = new Set<string>([
 
 function attachEngineCompatibility(entry: EffectRegistryEntry): EffectRegistryEntry {
   const isAudio = entry.category === 'audio_effect';
-  const rustDescriptorReady = RUST_DESCRIPTOR_READY_IDS.has(entry.id);
+  const rustSchemaRecognized = RUST_DESCRIPTOR_READY_IDS.has(entry.id);
   const compatibility: EffectEngineCompatibility = {
     version: 1,
-    supportedEngines: rustDescriptorReady
-      ? ['ts-pro', 'rust-native', 'rust-wasm']
-      : ['ts-pro'],
+    schemaRecognizedByRust: rustSchemaRecognized,
+    // Pixel rendering & Web Audio DSP currently execute strictly in FrameForge Pro (ts-pro).
+    // Rust Lite recognizes & preserves schema metadata but does not render effect pixels yet.
+    supportedEngines: ['ts-pro'],
     previewSupport: {
       tsPro: true,
-      rustLite: false, // Rust Lite currently provides frame-graph planning & Rec.709 math; pixel preview renders via TS Pro
+      rustLite: false,
     },
     exportSupport: {
       webCodecs: true,
@@ -848,6 +852,9 @@ export function listEffectsByCategory(category: EffectRegistryCategory): EffectR
 export interface ProjectEffectCompatibilityReport {
   targetEngine: 'ts-pro' | 'rust-native' | 'rust-wasm';
   totalEffects: number;
+  /** Effects whose descriptor schema is recognized & preserved by targetEngine. */
+  schemaRecognizedCount: number;
+  /** Effects that actually render/execute natively in targetEngine (0 for Rust until pixel renderer exists). */
   nativelySupportedCount: number;
   fallbackToTsProCount: number;
   unknownEffectIds: string[];
@@ -856,13 +863,15 @@ export interface ProjectEffectCompatibilityReport {
 
 /**
  * Audits all effects & transitions in a project for cross-engine compatibility.
- * Guarantees that engine switching never removes or alters unsupported effects.
+ * Strictly separates schema recognition from actual rendering support, and guarantees
+ * that engine switching never removes or alters unsupported effects.
  */
 export function checkProjectEffectCompatibility(
   project: ProjectData,
   targetEngine: 'ts-pro' | 'rust-native' | 'rust-wasm'
 ): ProjectEffectCompatibilityReport {
   let totalEffects = 0;
+  let schemaRecognizedCount = 0;
   let nativelySupportedCount = 0;
   let fallbackToTsProCount = 0;
   const unknownEffectIds: string[] = [];
@@ -875,8 +884,13 @@ export function checkProjectEffectCompatibility(
       fallbackToTsProCount += 1;
       return;
     }
-    const supported = entry.compatibility?.supportedEngines.includes(targetEngine) ?? targetEngine === 'ts-pro';
-    if (supported) {
+    const isRustTarget = targetEngine === 'rust-native' || targetEngine === 'rust-wasm';
+    if (!isRustTarget || entry.compatibility?.schemaRecognizedByRust) {
+      schemaRecognizedCount += 1;
+    }
+    const renderSupported =
+      entry.compatibility?.supportedEngines.includes(targetEngine) ?? targetEngine === 'ts-pro';
+    if (renderSupported) {
       nativelySupportedCount += 1;
     } else {
       fallbackToTsProCount += 1;
@@ -901,6 +915,7 @@ export function checkProjectEffectCompatibility(
   return {
     targetEngine,
     totalEffects,
+    schemaRecognizedCount,
     nativelySupportedCount,
     fallbackToTsProCount,
     unknownEffectIds,

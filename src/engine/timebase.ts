@@ -3,13 +3,13 @@ import type { TimelineClip } from '../types/project';
 export const MIN_CLIP_DURATION = 0.1;
 
 export function snapToFrame(seconds: number, fps: number): number {
-  const safeFps = Math.max(1, fps);
-  const clamped = Math.max(0, seconds);
+  const safeFps = Number.isFinite(fps) ? Math.max(1, fps) : 30;
+  const clamped = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
   return Math.round(clamped * safeFps) / safeFps;
 }
 
 export function secondsToTimecode(seconds: number, fps: number): string {
-  const safeFps = Math.max(1, Math.round(fps));
+  const safeFps = Number.isFinite(fps) ? Math.max(1, Math.round(fps)) : 30;
   const safeSeconds = Math.max(0, Number.isFinite(seconds) ? seconds : 0);
   const totalFrames = Math.floor(safeSeconds * safeFps + 1e-6);
   const frames = totalFrames % safeFps;

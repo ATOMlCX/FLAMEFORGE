@@ -11,6 +11,7 @@ import {
   saveLocalProxyBlob,
 } from '../storage/localDb';
 import { requestCloudPreviewProxy } from './processingOrchestrator';
+import { sharedResourceManager } from './resourceManager';
 
 export interface ProxyRecommendation {
   needed: boolean;
@@ -189,6 +190,7 @@ async function transcodeLocalEditingProxy(
     throw new Error('Could not initialize 2D canvas for local proxy transcode.');
   }
 
+  let abortHandler: (() => void) | null = null;
   try {
     await new Promise<void>((resolve, reject) => {
       const cleanup = () => {
@@ -234,7 +236,7 @@ async function transcodeLocalEditingProxy(
       recorder.onerror = () => reject(new Error('Local proxy recorder encountered an error.'));
     });
 
-    const onAbort = () => {
+    abortHandler = () => {
       try {
         video.pause();
         if (recorder.state !== 'inactive') recorder.stop();
@@ -242,10 +244,10 @@ async function transcodeLocalEditingProxy(
         // ignore
       }
     };
-    signal.addEventListener('abort', onAbort, { once: true });
+    signal.addEventListener('abort', abortHandler, { once: true });
 
     video.currentTime = 0;
-    // Play at 2x if browser supports it smoothly to finish faster while staying non-blocking
+    // Play at 1.5x if browser supports it smoothly to finish faster while staying non-blocking
     video.playbackRate = 1.5;
     recorder.start(250);
     await video.play();
@@ -283,6 +285,9 @@ async function transcodeLocalEditingProxy(
     onProgress(100);
     return { blob: proxyBlob, mimeType: proxyBlob.type || mimeType };
   } finally {
+    if (abortHandler) {
+      signal.removeEventListener('abort', abortHandler);
+    }
     video.pause();
     video.removeAttribute('src');
     video.load();
@@ -481,7 +486,21 @@ export class ProxyMediaManager {
             }
           }
 
-          // 3. Local non-blocking browser proxy transcode
+          // 3. Local non-blocking browser proxy transcode (defer cleanly under memory pressure)
+          const resourceSnap = sharedResourceManager.getSnapshot();
+          if (!resourceSnap.budget.allowBackgroundTasks) {
+            job.onStatus({
+              mediaId: job.asset.id,
+              state: 'skipped',
+              progress: 0,
+              resolution: job.targetResolution,
+              sourceFingerprint: fingerprint,
+              reason: `Deferred local proxy transcode (${resourceSnap.assessment.level} memory pressure) — adaptive preview scaling active.`,
+              updatedAt: Date.now(),
+            });
+            continue;
+          }
+
           job.onStatus({
             mediaId: job.asset.id,
             state: 'generating',

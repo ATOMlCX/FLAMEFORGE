@@ -40,16 +40,24 @@ if (typeof workerSelf.document === 'undefined' && typeof workerSelf.postMessage 
   };
 }
 
+interface PendingScopeRequest {
+  resolve: (result: FrameScopeAnalysis) => void;
+  fallback: () => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 /**
  * Resilient Video Scopes analyzer client:
  * Offloads pixel histogram/waveform/parade/vectorscope math onto a dedicated Web Worker
- * using zero-copy ArrayBuffer transfer when supported, with seamless main-thread fallback.
+ * using zero-copy ArrayBuffer transfer when supported, with seamless main-thread fallback
+ * and deterministic cleanup of pending timers/promises on dispose.
  */
 export class ScopeAnalysisRunner {
   private worker: Worker | null = null;
   private nextId = 1;
-  private pending = new Map<number, (result: FrameScopeAnalysis) => void>();
+  private pending = new Map<number, PendingScopeRequest>();
   private inFlight = false;
+  private disposed = false;
 
   constructor() {
     if (typeof window !== 'undefined' && typeof Worker !== 'undefined') {
@@ -58,13 +66,15 @@ export class ScopeAnalysisRunner {
           type: 'module',
         });
         this.worker.onmessage = (ev: MessageEvent<ScopeWorkerResponse>) => {
-          const resolve = this.pending.get(ev.data.id);
+          const entry = this.pending.get(ev.data.id);
+          if (!entry) return;
+          clearTimeout(entry.timer);
           this.pending.delete(ev.data.id);
           this.inFlight = this.pending.size > 0;
-          resolve?.(ev.data.analysis);
+          entry.resolve(ev.data.analysis);
         };
         this.worker.onerror = () => {
-          this.disposeWorker();
+          this.disposeWorkerAndSettlePending();
         };
       } catch {
         this.worker = null;
@@ -80,7 +90,7 @@ export class ScopeAnalysisRunner {
     imageData: ImageData,
     options?: ScopeAnalyzeOptions
   ): Promise<FrameScopeAnalysis> {
-    if (!this.worker) {
+    if (this.disposed || !this.worker) {
       return analyzeFrameForScopes(imageData.data, imageData.width, imageData.height, options);
     }
 
@@ -91,18 +101,19 @@ export class ScopeAnalysisRunner {
     const buffer = copy.buffer;
 
     return await new Promise<FrameScopeAnalysis>((resolve) => {
-      const safetyTimer = setTimeout(() => {
+      const fallback = () => {
+        resolve(analyzeFrameForScopes(imageData.data, imageData.width, imageData.height, options));
+      };
+
+      const timer = setTimeout(() => {
         if (this.pending.has(id)) {
           this.pending.delete(id);
           this.inFlight = this.pending.size > 0;
-          resolve(analyzeFrameForScopes(imageData.data, imageData.width, imageData.height, options));
+          fallback();
         }
       }, 350);
 
-      this.pending.set(id, (result) => {
-        clearTimeout(safetyTimer);
-        resolve(result);
-      });
+      this.pending.set(id, { resolve, fallback, timer });
 
       try {
         this.worker?.postMessage(
@@ -116,24 +127,34 @@ export class ScopeAnalysisRunner {
           [buffer]
         );
       } catch {
-        clearTimeout(safetyTimer);
+        clearTimeout(timer);
         this.pending.delete(id);
         this.inFlight = this.pending.size > 0;
-        resolve(analyzeFrameForScopes(imageData.data, imageData.width, imageData.height, options));
+        fallback();
       }
     });
   }
 
-  private disposeWorker() {
+  private disposeWorkerAndSettlePending() {
     if (this.worker) {
-      this.worker.terminate();
+      try {
+        this.worker.terminate();
+      } catch {
+        // ignore termination error
+      }
       this.worker = null;
     }
+    const entries = Array.from(this.pending.values());
+    this.pending.clear();
     this.inFlight = false;
+    for (const entry of entries) {
+      clearTimeout(entry.timer);
+      entry.fallback();
+    }
   }
 
   dispose() {
-    this.disposeWorker();
-    this.pending.clear();
+    this.disposed = true;
+    this.disposeWorkerAndSettlePending();
   }
 }

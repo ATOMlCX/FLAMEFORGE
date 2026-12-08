@@ -2,16 +2,16 @@
 //! Accepts JSON command payloads matching the TypeScript `RustBridgeCommand` protocol.
 
 use ff_core::{
-    EngineCapabilities, EngineError, EngineResult, EngineTarget, ProjectData, TimelineClip,
-    ENGINE_PROTOCOL_VERSION, ENGINE_SCHEMA_VERSION,
+    ENGINE_PROTOCOL_VERSION, ENGINE_SCHEMA_VERSION, EngineCapabilities, EngineError, EngineResult,
+    EngineTarget, ProjectData, TimelineClip,
 };
 use ff_effects::list_rust_supported_effects;
 use ff_export::{build_export_plan, is_static_frame_span};
-use ff_render::{build_frame_render_plan, FrameRenderPlan};
+use ff_render::{FrameRenderPlan, build_frame_render_plan};
 use ff_timeline::{
-    compute_project_duration, evaluate_clip_at_local_time, find_snap_time, insert_clip_with_ripple,
-    overwrite_clip_on_track, ripple_delete_clips, snap_to_frame, split_clip_at_time,
-    trim_clip_bounds, EvaluatedClipState, TrimEdge,
+    EvaluatedClipState, TrimEdge, compute_project_duration, evaluate_clip_at_local_time,
+    find_snap_time, insert_clip_with_ripple, overwrite_clip_on_track, ripple_delete_clips,
+    snap_to_frame, split_clip_at_time, trim_clip_bounds,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -132,48 +132,60 @@ pub fn dispatch_timeline_json(payload_json: &str) -> EngineResult<String> {
             beat_markers,
             exclude_clip_ids,
             threshold_seconds,
-        } => serde_json::to_value(find_snap_time(
-            target_time,
-            &clips,
-            playhead_time,
-            &beat_markers,
-            &exclude_clip_ids,
-            threshold_seconds,
-        ))?,
+        } => {
+            let res = find_snap_time(
+                target_time,
+                &clips,
+                playhead_time,
+                &beat_markers,
+                &exclude_clip_ids,
+                threshold_seconds,
+            );
+            serde_json::to_value(res)?
+        }
         TimelineCommand::SplitClip {
             clip,
             split_time,
             fps,
             new_id,
-        } => serde_json::to_value(split_clip_at_time(&clip, split_time, fps, &new_id))?,
+        } => {
+            let res = split_clip_at_time(&clip, split_time, fps, &new_id);
+            serde_json::to_value(res)?
+        }
         TimelineCommand::TrimClip {
             clip,
             edge,
             new_time,
             fps,
             max_media_duration,
-        } => serde_json::to_value(trim_clip_bounds(
-            &clip,
-            edge,
-            new_time,
-            fps,
-            max_media_duration,
-        ))?,
+        } => {
+            let res = trim_clip_bounds(&clip, edge, new_time, fps, max_media_duration);
+            serde_json::to_value(res)?
+        }
         TimelineCommand::RippleDelete {
             clips,
             clip_ids,
             fps,
-        } => serde_json::to_value(ripple_delete_clips(&clips, &clip_ids, fps))?,
+        } => {
+            let res = ripple_delete_clips(&clips, &clip_ids, fps);
+            serde_json::to_value(res)?
+        }
         TimelineCommand::InsertRipple {
             clips,
             new_clip,
             fps,
-        } => serde_json::to_value(insert_clip_with_ripple(&clips, new_clip, fps))?,
+        } => {
+            let res = insert_clip_with_ripple(&clips, new_clip, fps);
+            serde_json::to_value(res)?
+        }
         TimelineCommand::OverwriteClip {
             clips,
             new_clip,
             fps,
-        } => serde_json::to_value(overwrite_clip_on_track(&clips, new_clip, fps))?,
+        } => {
+            let res = overwrite_clip_on_track(&clips, new_clip, fps);
+            serde_json::to_value(res)?
+        }
         TimelineCommand::EvaluateClip { clip, local_time } => {
             let state: EvaluatedClipState = evaluate_clip_at_local_time(&clip, local_time);
             serde_json::to_value(state)?
@@ -189,12 +201,18 @@ pub fn dispatch_timeline_json(payload_json: &str) -> EngineResult<String> {
             project,
             prev_time_sec,
             next_time_sec,
-        } => serde_json::to_value(is_static_frame_span(&project, prev_time_sec, next_time_sec))?,
+        } => {
+            let is_static = is_static_frame_span(&project, prev_time_sec, next_time_sec);
+            serde_json::to_value(is_static)?
+        }
         TimelineCommand::BuildExportPlan {
             project,
             fps,
             bitrate_mbps,
-        } => serde_json::to_value(build_export_plan(&project, fps, bitrate_mbps))?,
+        } => {
+            let plan = build_export_plan(&project, fps, bitrate_mbps);
+            serde_json::to_value(plan)?
+        }
         TimelineCommand::SupportedEffects => serde_json::to_value(list_rust_supported_effects())?,
     };
 

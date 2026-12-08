@@ -7,6 +7,7 @@ coverage/
 src-tauri/target/
 rust-engine/target/
 rust-engine/bindings/wasm/pkg/
+public/wasm/
 .playwright-cli/
 .aistudio/
 .DS_Store

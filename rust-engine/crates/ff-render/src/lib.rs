@@ -1,7 +1,7 @@
 //! Frame graph planner and transition envelope solver mirroring `src/engine/compositor.ts`.
 
 use ff_core::{ProjectData, TimelineClip};
-use ff_timeline::{compute_speed_ramp_multiplier, evaluate_clip_at_local_time, EvaluatedClipState};
+use ff_timeline::{EvaluatedClipState, compute_speed_ramp_multiplier, evaluate_clip_at_local_time};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 

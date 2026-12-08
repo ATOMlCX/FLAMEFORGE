@@ -3,9 +3,12 @@ import {
   type ExportSettings,
   type MediaAsset,
   type ProjectData,
+  type TimelineClip,
 } from '../types/project';
 import type { DeviceTier, OrchestratedJob } from '../types/hybrid';
 import { renderFrameToCanvas, type CompositorMediaSource } from './compositor';
+import { evaluateKeyframes } from './keyframes';
+import { sharedResourceManager } from './resourceManager';
 import { computeProjectDuration, computeSpeedRampMultiplier } from './timebase';
 
 export interface WebCodecsExportCapability {
@@ -52,6 +55,10 @@ export interface WebCodecsRenderOptions {
   mediaAssets: MediaAsset[];
   mediaBlobs: Record<string, Blob>;
   deviceTier?: DeviceTier;
+  /** Optional explicit cap used ONLY by short synthetic benchmark runs (never for user exports). */
+  maxBenchmarkDurationSec?: number;
+  /** Must be explicitly true to allow video-only MP4 when project has audio but AAC AudioEncoder is unsupported. */
+  allowSilentAudioFallback?: boolean;
   signal: AbortSignal;
   onProgress: (patch: Partial<OrchestratedJob>) => void;
 }
@@ -69,6 +76,140 @@ export interface WebCodecsRenderOutput {
   audioCodecLabel?: string;
   notice?: string;
   metrics: ExportBenchmarkMetrics;
+}
+
+export interface AudioMixChunkWindow {
+  index: number;
+  startSec: number;
+  durationSec: number;
+  startSample: number;
+  sampleCount: number;
+}
+
+export interface Mp4StructuralVerificationResult {
+  hasFtyp: boolean;
+  hasMoov: boolean;
+  hasMvhd: boolean;
+  hasMdat: boolean;
+  mdatBytes: number;
+  hasVideoTrack: boolean;
+  hasAudioTrack: boolean;
+  hasSampleTable: boolean;
+  verificationScope: 'container-structure';
+  width: number;
+  height: number;
+  duration: number;
+}
+
+export interface LongExportAdvisory {
+  shouldWarn: boolean;
+  estimatedOutputMB: number;
+  durationSec: number;
+  message: string | null;
+}
+
+export class WebCodecsAudioUnavailableError extends Error {
+  readonly code = 'WEBCODECS_AAC_UNAVAILABLE' as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'WebCodecsAudioUnavailableError';
+  }
+}
+
+/**
+ * Computes full, unclamped export duration from timeline clips and captions.
+ * Never truncates user projects at an arbitrary 10-minute ceiling.
+ */
+export function resolveExportDurationSec(project: ProjectData): number {
+  const computed = computeProjectDuration(
+    project.clips,
+    project.captions.map((c) => c.endTime)
+  );
+  return Math.max(1, Number.isFinite(computed) ? computed : 1);
+}
+
+/**
+ * Evaluates whether a local in-browser export should show a pre-export memory/time advisory
+ * without truncating the user's timeline.
+ */
+export function evaluateLongExportAdvisory(
+  durationSec: number,
+  settings: ExportSettings,
+  deviceTier: DeviceTier
+): LongExportAdvisory {
+  const safeDur = Math.max(0, Number.isFinite(durationSec) ? durationSec : 0);
+  const videoMbps = Math.max(1, settings.bitrateMbps || 8);
+  const audioMbps = (settings.audioBitrateKbps || 192) / 1000;
+  const estimatedOutputMB = Number((((videoMbps + audioMbps) * safeDur) / 8).toFixed(1));
+
+  const ramWarningMB = deviceTier === 'LOW' ? 180 : deviceTier === 'MEDIUM' ? 400 : 750;
+  const isLong = safeDur > 600;
+  const isLargeMemory = estimatedOutputMB >= ramWarningMB;
+
+  if (!isLong && !isLargeMemory) {
+    return { shouldWarn: false, estimatedOutputMB, durationSec: safeDur, message: null };
+  }
+
+  const mins = (safeDur / 60).toFixed(1);
+  return {
+    shouldWarn: true,
+    estimatedOutputMB,
+    durationSec: safeDur,
+    message:
+      `Full ${mins}-minute timeline (~${estimatedOutputMB} MB estimated MP4) will export without truncation. ` +
+      `Browser MP4 muxing buffers output in RAM; on low-memory/mobile devices consider 720p, lower bitrate, or self-hosted Cloud FFmpeg if your browser runs out of memory.`,
+  };
+}
+
+/**
+ * Returns audible clips that are active on non-muted (and solo-eligible) tracks with source media.
+ */
+export function getAudibleProjectClips(
+  project: ProjectData,
+  mediaBlobs: Record<string, Blob>
+): TimelineClip[] {
+  const trackMap = new Map(project.tracks.map((t) => [t.id, t]));
+  const anySolo = project.tracks.some((t) => t.solo);
+  return project.clips.filter((clip) => {
+    if ((clip.kind !== 'audio' && clip.kind !== 'video') || !clip.mediaId) return false;
+    const track = trackMap.get(clip.trackId);
+    if (!track || track.muted || (anySolo && !track.solo)) return false;
+    if (clip.audio.muted || clip.audio.volume <= 0.001) return false;
+    return Boolean(mediaBlobs[clip.mediaId]);
+  });
+}
+
+/**
+ * Pure chunk planner for streaming OfflineAudioContext mixdown.
+ * Keeps each offline audio render buffer bounded (~4.6 MB per 12s stereo chunk at 48 kHz)
+ * with exact integer sample boundaries and zero cumulative timestamp drift.
+ */
+export function planAudioMixChunks(
+  totalDurationSec: number,
+  sampleRate = 48000,
+  chunkDurationSec = 12
+): AudioMixChunkWindow[] {
+  const safeRate = Math.max(8000, Math.round(sampleRate));
+  const safeDur = Math.max(0.1, Number.isFinite(totalDurationSec) ? totalDurationSec : 1);
+  const totalSamples = Math.max(1, Math.ceil(safeDur * safeRate));
+  const samplesPerChunk = Math.max(safeRate, Math.round(Math.max(1, chunkDurationSec) * safeRate));
+
+  const chunks: AudioMixChunkWindow[] = [];
+  let startSample = 0;
+  let index = 0;
+  while (startSample < totalSamples) {
+    const sampleCount = Math.min(samplesPerChunk, totalSamples - startSample);
+    chunks.push({
+      index,
+      startSec: startSample / safeRate,
+      durationSec: sampleCount / safeRate,
+      startSample,
+      sampleCount,
+    });
+    startSample += sampleCount;
+    index += 1;
+  }
+  return chunks;
 }
 
 /**
@@ -136,7 +277,8 @@ export function isStaticFrameSpan(project: ProjectData, timeA: number, timeB: nu
 
 /**
  * Fast, non-blocking feature detection for WebCodecs MP4 (H.264 + optional AAC).
- * Never runs an expensive encode benchmark just to select the export path.
+ * Never runs an expensive encode benchmark just to select the export path,
+ * and never claims guaranteed hardware acceleration from a `"prefer-hardware"` hint alone.
  */
 export async function probeWebCodecsExportCapability(
   settings: ExportSettings,
@@ -237,7 +379,7 @@ export async function probeWebCodecsExportCapability(
     audioSupported,
     reason:
       selectedHw === 'prefer-hardware'
-        ? `WebCodecs hardware-preferred H.264 (${selectedCodec}) + MP4 muxer ready.`
+        ? `WebCodecs H.264 (${selectedCodec}, prefer-hardware requested — actual GPU/CPU chosen by browser) + MP4 muxer ready.`
         : `WebCodecs software H.264 (${selectedCodec}) + MP4 muxer ready.`,
   };
 }
@@ -276,145 +418,474 @@ async function seekVideoExact(video: HTMLVideoElement, targetSec: number): Promi
   });
 }
 
+function readFourCC(bytes: Uint8Array, offset: number): string {
+  return String.fromCharCode(
+    bytes[offset],
+    bytes[offset + 1],
+    bytes[offset + 2],
+    bytes[offset + 3]
+  );
+}
+
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] << 24) >>> 0) +
+    (bytes[offset + 1] << 16) +
+    (bytes[offset + 2] << 8) +
+    bytes[offset + 3]
+  );
+}
+
+interface IsoBoxInfo {
+  type: string;
+  start: number;
+  headerSize: number;
+  end: number;
+}
+
+function iterateIsoBoxes(bytes: Uint8Array, start: number, end: number): IsoBoxInfo[] {
+  const boxes: IsoBoxInfo[] = [];
+  let offset = start;
+  while (offset + 8 <= end) {
+    const size32 = readUint32BE(bytes, offset);
+    const type = readFourCC(bytes, offset + 4);
+    let headerSize = 8;
+    let boxSize = size32;
+
+    if (size32 === 1) {
+      if (offset + 16 > end) {
+        throw new Error(`Export verification failed: truncated 64-bit MP4 box "${type}".`);
+      }
+      const hi = readUint32BE(bytes, offset + 8);
+      const lo = readUint32BE(bytes, offset + 12);
+      boxSize = hi * 0x1_0000_0000 + lo;
+      headerSize = 16;
+    } else if (size32 === 0) {
+      boxSize = end - offset;
+    }
+
+    if (boxSize < headerSize || offset + boxSize > end) {
+      throw new Error(
+        `Export verification failed: malformed MP4 box "${type}" length (${boxSize} bytes).`
+      );
+    }
+
+    boxes.push({
+      type,
+      start: offset,
+      headerSize,
+      end: offset + boxSize,
+    });
+    offset += boxSize;
+  }
+  return boxes;
+}
+
 /**
- * Offline Audio Mixdown via OfflineAudioContext: mixes all active audio/video clips
- * faster than real time with volume, fades, speed rate, and 3-band EQ, preserving A/V sync.
+ * Pure ISO BMFF structural validator for MP4 byte buffers.
+ * Validates top-level box integrity (`ftyp`, `moov`, `mdat` with payload) and nested
+ * movie/track tables (`mvhd`, `trak` -> `mdia` -> `hdlr` vide/soun & `minf` -> `stbl`).
+ * Note: This verifies container structure — it does NOT perform full frame-by-frame decoder playback.
  */
-async function renderOfflineAudioMix(
-  project: ProjectData,
-  mediaBlobs: Record<string, Blob>,
-  totalDurationSec: number,
-  sampleRate = 48000
-): Promise<AudioBuffer | null> {
-  const OfflineCtx =
-    typeof window !== 'undefined'
-      ? window.OfflineAudioContext ||
-        (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext }).webkitOfflineAudioContext
-      : undefined;
-  if (!OfflineCtx) return null;
+export function parseAndValidateMp4Structure(
+  bytes: Uint8Array,
+  options?: { expectAudio?: boolean }
+): Mp4StructuralVerificationResult {
+  if (bytes.length < 64) {
+    throw new Error('Export verification failed: generated MP4 file is unexpectedly small.');
+  }
 
-  const trackMap = new Map(project.tracks.map((t) => [t.id, t]));
-  const anySolo = project.tracks.some((t) => t.solo);
-  const audibleClips = project.clips.filter((clip) => {
-    if ((clip.kind !== 'audio' && clip.kind !== 'video') || !clip.mediaId) return false;
-    const track = trackMap.get(clip.trackId);
-    if (!track || track.muted || (anySolo && !track.solo)) return false;
-    if (clip.audio.muted || clip.audio.volume <= 0.001) return false;
-    return Boolean(mediaBlobs[clip.mediaId]);
-  });
+  const topBoxes = iterateIsoBoxes(bytes, 0, bytes.length);
+  if (topBoxes.length === 0 || topBoxes[0].type !== 'ftyp') {
+    throw new Error('Export verification failed: MP4 ftyp header box missing.');
+  }
 
-  if (audibleClips.length === 0) return null;
+  let hasMoov = false;
+  let hasMvhd = false;
+  let hasMdat = false;
+  let mdatBytes = 0;
+  let hasVideoTrack = false;
+  let hasAudioTrack = false;
+  let hasSampleTable = false;
 
-  const totalSamples = Math.max(sampleRate, Math.ceil(totalDurationSec * sampleRate));
-  const offline = new OfflineCtx(2, totalSamples, sampleRate);
-  const decodedCache = new Map<string, AudioBuffer>();
-  let scheduledCount = 0;
-
-  for (const clip of audibleClips) {
-    if (!clip.mediaId) continue;
-    let decoded = decodedCache.get(clip.mediaId);
-    if (!decoded) {
-      const blob = mediaBlobs[clip.mediaId];
-      if (blob) {
-        try {
-          const ab = await blob.arrayBuffer();
-          decoded = await offline.decodeAudioData(ab.slice(0));
-          decodedCache.set(clip.mediaId, decoded);
-        } catch {
-          // Video without audio stream
+  for (const box of topBoxes) {
+    if (box.type === 'mdat') {
+      hasMdat = true;
+      mdatBytes += Math.max(0, box.end - (box.start + box.headerSize));
+    } else if (box.type === 'moov') {
+      hasMoov = true;
+      const moovChildren = iterateIsoBoxes(bytes, box.start + box.headerSize, box.end);
+      for (const child of moovChildren) {
+        if (child.type === 'mvhd') {
+          hasMvhd = true;
+        } else if (child.type === 'trak') {
+          const trakChildren = iterateIsoBoxes(bytes, child.start + child.headerSize, child.end);
+          for (const trakChild of trakChildren) {
+            if (trakChild.type === 'mdia') {
+              const mdiaChildren = iterateIsoBoxes(
+                bytes,
+                trakChild.start + trakChild.headerSize,
+                trakChild.end
+              );
+              for (const mdiaChild of mdiaChildren) {
+                if (mdiaChild.type === 'hdlr') {
+                  // FullBox: 4 bytes version/flags + 4 bytes pre_defined + 4 bytes handler_type
+                  const handlerOffset = mdiaChild.start + mdiaChild.headerSize + 8;
+                  if (handlerOffset + 4 <= mdiaChild.end) {
+                    const handler = readFourCC(bytes, handlerOffset);
+                    if (handler === 'vide') hasVideoTrack = true;
+                    if (handler === 'soun') hasAudioTrack = true;
+                  }
+                } else if (mdiaChild.type === 'minf') {
+                  const minfChildren = iterateIsoBoxes(
+                    bytes,
+                    mdiaChild.start + mdiaChild.headerSize,
+                    mdiaChild.end
+                  );
+                  if (minfChildren.some((b) => b.type === 'stbl')) {
+                    hasSampleTable = true;
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }
-    if (!decoded) continue;
-
-    const src = offline.createBufferSource();
-    src.buffer = decoded;
-    src.playbackRate.value = Math.max(0.25, Math.min(4.0, clip.speed.rate || 1));
-
-    const gain = offline.createGain();
-    const baseVol = Math.max(0, Math.min(2, clip.audio.volume));
-    const startAt = Math.max(0, clip.startTime);
-    const endAt = startAt + clip.duration;
-
-    if (clip.audio.fadeIn > 0.05) {
-      gain.gain.setValueAtTime(0.001, startAt);
-      gain.gain.linearRampToValueAtTime(baseVol, startAt + Math.min(clip.duration / 2, clip.audio.fadeIn));
-    } else {
-      gain.gain.setValueAtTime(baseVol, startAt);
-    }
-    if (clip.audio.fadeOut > 0.05) {
-      const fo = Math.min(clip.duration / 2, clip.audio.fadeOut);
-      gain.gain.setValueAtTime(baseVol, Math.max(startAt, endAt - fo));
-      gain.gain.linearRampToValueAtTime(0.001, endAt);
-    }
-
-    let tail: AudioNode = src;
-    if (Math.abs(clip.audio.eqLow) > 0.5) {
-      const low = offline.createBiquadFilter();
-      low.type = 'lowshelf';
-      low.frequency.value = 180;
-      low.gain.value = clip.audio.eqLow;
-      tail.connect(low);
-      tail = low;
-    }
-    if (Math.abs(clip.audio.eqMid) > 0.5) {
-      const mid = offline.createBiquadFilter();
-      mid.type = 'peaking';
-      mid.frequency.value = 1400;
-      mid.gain.value = clip.audio.eqMid;
-      tail.connect(mid);
-      tail = mid;
-    }
-    if (Math.abs(clip.audio.eqHigh) > 0.5) {
-      const high = offline.createBiquadFilter();
-      high.type = 'highshelf';
-      high.frequency.value = 5000;
-      high.gain.value = clip.audio.eqHigh;
-      tail.connect(high);
-      tail = high;
-    }
-
-    tail.connect(gain);
-    gain.connect(offline.destination);
-
-    const offset = Math.max(0, Math.min(decoded.duration - 0.05, clip.sourceIn));
-    const playDur = Math.max(0.05, Math.min(decoded.duration - offset, clip.sourceOut - clip.sourceIn));
-    src.start(startAt, offset, playDur);
-    scheduledCount += 1;
   }
 
-  if (scheduledCount === 0) return null;
-  return await offline.startRendering();
+  if (!hasMoov || !hasMvhd) {
+    throw new Error('Export verification failed: MP4 moov/mvhd movie header box is missing.');
+  }
+  if (!hasVideoTrack || !hasSampleTable) {
+    throw new Error('Export verification failed: MP4 video track (trak/mdia/hdlr=vide/stbl) is missing.');
+  }
+  if (!hasMdat || mdatBytes <= 0) {
+    throw new Error('Export verification failed: MP4 mdat media payload box is missing or empty.');
+  }
+  if (options?.expectAudio && !hasAudioTrack) {
+    throw new Error('Export verification failed: expected AAC audio track (hdlr=soun) is missing from MP4.');
+  }
+
+  return {
+    hasFtyp: true,
+    hasMoov,
+    hasMvhd,
+    hasMdat,
+    mdatBytes,
+    hasVideoTrack,
+    hasAudioTrack,
+    hasSampleTable,
+    verificationScope: 'container-structure',
+    width: 0,
+    height: 0,
+    duration: 0,
+  };
 }
 
-export async function verifyMp4BlobContainer(blob: Blob): Promise<{
-  width: number;
-  height: number;
-  duration: number;
-}> {
-  if (blob.size < 512) {
+export async function verifyMp4BlobContainer(
+  blob: Blob,
+  options?: { expectAudio?: boolean }
+): Promise<Mp4StructuralVerificationResult> {
+  if (blob.size < 64) {
     throw new Error('Export verification failed: generated MP4 file is unexpectedly small.');
   }
-  const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
-  const isMp4 =
-    head.length >= 8 &&
-    head[4] === 0x66 &&
-    head[5] === 0x74 &&
-    head[6] === 0x79 &&
-    head[7] === 0x70;
-  if (!isMp4) {
-    throw new Error('Export verification failed: MP4 ftyp header box missing.');
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return parseAndValidateMp4Structure(bytes, options);
+}
+
+function getOfflineAudioContextCtor(): typeof OfflineAudioContext | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return (
+    window.OfflineAudioContext ||
+    (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
+      .webkitOfflineAudioContext
+  );
+}
+
+/**
+ * Evaluates clip gain at a clip-local timestamp including volume keyframes, fade-in, and fade-out.
+ */
+function sampleClipAudioGainAtLocalTime(clip: TimelineClip, localTime: number): number {
+  let gain = evaluateKeyframes(clip.keyframes, 'volume', localTime, clip.audio.volume);
+  gain = Math.max(0, Math.min(2, gain));
+  if (clip.audio.fadeIn > 0.05 && localTime < clip.audio.fadeIn) {
+    const fadeDur = Math.min(clip.duration / 2, clip.audio.fadeIn);
+    if (fadeDur > 0) {
+      gain *= Math.max(0.001, Math.min(1, localTime / fadeDur));
+    }
   }
-  return { width: 0, height: 0, duration: 0 };
+  const remaining = clip.duration - localTime;
+  if (clip.audio.fadeOut > 0.05 && remaining < clip.audio.fadeOut) {
+    const fadeDur = Math.min(clip.duration / 2, clip.audio.fadeOut);
+    if (fadeDur > 0) {
+      gain *= Math.max(0.001, Math.min(1, remaining / fadeDur));
+    }
+  }
+  return gain;
+}
+
+/**
+ * Chunked OfflineAudioContext -> WebCodecs AAC encoder.
+ * Renders audio in bounded 12-second stereo chunks (releasing each chunk & retired source AudioBuffer
+ * immediately) so long timelines never allocate a single giant PCM buffer in RAM.
+ * Preserves clip timing, A/V sync, speed rate, volume keyframes, fades, 3-band EQ, and audio effects.
+ */
+async function encodeChunkedOfflineAudioTrack(params: {
+  audibleClips: TimelineClip[];
+  mediaBlobs: Record<string, Blob>;
+  totalDurationSec: number;
+  sampleRate: number;
+  audioEncoder: AudioEncoder;
+  signal: AbortSignal;
+  onChunkProgress: (chunkIndex: number, totalChunks: number) => void;
+}): Promise<boolean> {
+  const {
+    audibleClips,
+    mediaBlobs,
+    totalDurationSec,
+    sampleRate,
+    audioEncoder,
+    signal,
+    onChunkProgress,
+  } = params;
+
+  const OfflineCtx = getOfflineAudioContextCtor();
+  if (!OfflineCtx || typeof AudioData !== 'function') {
+    throw new WebCodecsAudioUnavailableError(
+      'OfflineAudioContext or WebCodecs AudioData is unavailable for audio encoding.'
+    );
+  }
+
+  // Track last timeline end per mediaId so decoded AudioBuffers can be freed as chunks advance
+  const mediaLastEndSec = new Map<string, number>();
+  for (const clip of audibleClips) {
+    if (!clip.mediaId) continue;
+    const end = clip.startTime + clip.duration;
+    mediaLastEndSec.set(clip.mediaId, Math.max(mediaLastEndSec.get(clip.mediaId) ?? 0, end));
+  }
+
+  const decodedCache = new Map<string, AudioBuffer | null>();
+  const decoderCtx = new OfflineCtx(2, 128, sampleRate);
+  const chunks = planAudioMixChunks(totalDurationSec, sampleRate, 12);
+  let encodedAnyAudio = false;
+
+  for (const chunk of chunks) {
+    if (signal.aborted) {
+      throw new DOMException('Render cancelled by user', 'AbortError');
+    }
+
+    const chunkStart = chunk.startSec;
+    const chunkEnd = chunk.startSec + chunk.durationSec;
+
+    // Release decoded buffers for media assets that are completely finished before this chunk
+    for (const [mediaId, lastEnd] of mediaLastEndSec.entries()) {
+      if (lastEnd <= chunkStart - 0.05 && decodedCache.has(mediaId)) {
+        decodedCache.delete(mediaId);
+      }
+    }
+
+    const overlapping = audibleClips.filter(
+      (c) => c.startTime < chunkEnd && c.startTime + c.duration > chunkStart
+    );
+
+    const offline = new OfflineCtx(2, chunk.sampleCount, sampleRate);
+    let scheduledInChunk = 0;
+
+    for (const clip of overlapping) {
+      if (!clip.mediaId) continue;
+      let decoded = decodedCache.get(clip.mediaId);
+      if (decoded === undefined) {
+        const blob = mediaBlobs[clip.mediaId];
+        if (blob) {
+          try {
+            const ab = await blob.arrayBuffer();
+            decoded = await decoderCtx.decodeAudioData(ab.slice(0));
+          } catch {
+            decoded = null; // Video without an audio stream
+          }
+        } else {
+          decoded = null;
+        }
+        decodedCache.set(clip.mediaId, decoded);
+      }
+      if (!decoded) continue;
+
+      const overlapStart = Math.max(chunkStart, clip.startTime);
+      const overlapEnd = Math.min(chunkEnd, clip.startTime + clip.duration);
+      const overlapTimelineDur = overlapEnd - overlapStart;
+      if (overlapTimelineDur <= 0.002) continue;
+
+      const rate = Math.max(0.25, Math.min(4.0, clip.speed.rate || 1));
+      const clipLocalOffset = overlapStart - clip.startTime;
+      const sourceOffset = clip.sourceIn + clipLocalOffset * rate;
+      if (sourceOffset >= decoded.duration - 0.01) continue;
+
+      const maxSourceDur = Math.max(0, Math.min(decoded.duration, clip.sourceOut) - sourceOffset);
+      const sourcePlayDur = Math.min(maxSourceDur, overlapTimelineDur * rate);
+      if (sourcePlayDur <= 0.002) continue;
+
+      const src = offline.createBufferSource();
+      src.buffer = decoded;
+      src.playbackRate.value = rate;
+
+      const gain = offline.createGain();
+      const chunkWhen = Math.max(0, overlapStart - chunkStart);
+      const hasVolumeKeyframes = clip.keyframes.some((k) => k.property === 'volume');
+      const hasFades = clip.audio.fadeIn > 0.05 || clip.audio.fadeOut > 0.05;
+
+      if (hasVolumeKeyframes || hasFades) {
+        // Sample envelope finely across the active slice (every 50ms) to preserve keyframes + fades
+        const stepSec = 0.05;
+        const steps = Math.max(1, Math.ceil(overlapTimelineDur / stepSec));
+        for (let s = 0; s <= steps; s++) {
+          const dt = Math.min(overlapTimelineDur, s * stepSec);
+          const g = sampleClipAudioGainAtLocalTime(clip, clipLocalOffset + dt);
+          if (s === 0) {
+            gain.gain.setValueAtTime(g, chunkWhen);
+          } else {
+            gain.gain.linearRampToValueAtTime(g, chunkWhen + dt);
+          }
+        }
+      } else {
+        gain.gain.setValueAtTime(Math.max(0, Math.min(2, clip.audio.volume)), chunkWhen);
+      }
+
+      let tail: AudioNode = src;
+      const eqLow =
+        clip.audio.eqLow +
+        (clip.audio.audioEffect === 'bass_boost' ? 6 : clip.audio.audioEffect === 'radio' ? -8 : 0);
+      const eqMid =
+        clip.audio.eqMid +
+        (clip.audio.audioEffect === 'studio_voice' || clip.audio.audioEffect === 'radio' ? 4 : 0);
+      const eqHigh =
+        clip.audio.eqHigh +
+        (clip.audio.audioEffect === 'radio' ? -7 : clip.audio.audioEffect === 'cinema_reverb' ? -2 : 0);
+
+      if (Math.abs(eqLow) > 0.5) {
+        const low = offline.createBiquadFilter();
+        low.type = 'lowshelf';
+        low.frequency.value = 180;
+        low.gain.value = Math.max(-18, Math.min(18, eqLow));
+        tail.connect(low);
+        tail = low;
+      }
+      if (Math.abs(eqMid) > 0.5) {
+        const mid = offline.createBiquadFilter();
+        mid.type = 'peaking';
+        mid.frequency.value = 1400;
+        mid.gain.value = Math.max(-18, Math.min(18, eqMid));
+        tail.connect(mid);
+        tail = mid;
+      }
+      if (Math.abs(eqHigh) > 0.5) {
+        const high = offline.createBiquadFilter();
+        high.type = 'highshelf';
+        high.frequency.value = 5000;
+        high.gain.value = Math.max(-18, Math.min(18, eqHigh));
+        tail.connect(high);
+        tail = high;
+      }
+
+      tail.connect(gain);
+      gain.connect(offline.destination);
+      src.start(chunkWhen, sourceOffset, sourcePlayDur);
+      scheduledInChunk += 1;
+    }
+
+    const renderedChunk = await offline.startRendering();
+    if (scheduledInChunk > 0) {
+      encodedAnyAudio = true;
+    }
+
+    // Feed rendered stereo PCM chunk into WebCodecs AudioEncoder with exact cumulative timestamps
+    const channels = renderedChunk.numberOfChannels;
+    const frameBlock = 4096;
+    const chunkLen = renderedChunk.length;
+
+    for (let offset = 0; offset < chunkLen; offset += frameBlock) {
+      if (signal.aborted) {
+        throw new DOMException('Render cancelled by user', 'AbortError');
+      }
+      const framesInBlock = Math.min(frameBlock, chunkLen - offset);
+      const planar = new Float32Array(framesInBlock * channels);
+      for (let ch = 0; ch < channels; ch++) {
+        const chData = renderedChunk.getChannelData(ch);
+        planar.set(chData.subarray(offset, offset + framesInBlock), ch * framesInBlock);
+      }
+      const absoluteSample = chunk.startSample + offset;
+      const audioData = new AudioData({
+        format: 'f32-planar',
+        sampleRate,
+        numberOfFrames: framesInBlock,
+        numberOfChannels: channels,
+        timestamp: Math.round((absoluteSample / sampleRate) * 1_000_000),
+        data: planar,
+      });
+      try {
+        audioEncoder.encode(audioData);
+      } finally {
+        audioData.close();
+      }
+
+      while (audioEncoder.encodeQueueSize > 8) {
+        if (signal.aborted) {
+          throw new DOMException('Render cancelled by user', 'AbortError');
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 4));
+      }
+    }
+
+    onChunkProgress(chunk.index + 1, chunks.length);
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+
+  decodedCache.clear();
+  return encodedAnyAudio;
+}
+
+/**
+ * Checks whether at least one audible clip actually contains a decodable audio stream.
+ * Prevents mistakenly failing a silent video-only project when AAC AudioEncoder is missing.
+ */
+async function probeHasDecodableAudioStream(
+  audibleClips: TimelineClip[],
+  mediaBlobs: Record<string, Blob>
+): Promise<boolean> {
+  if (audibleClips.length === 0) return false;
+  if (audibleClips.some((c) => c.kind === 'audio')) return true;
+
+  const OfflineCtx = getOfflineAudioContextCtor();
+  if (!OfflineCtx) return true; // Conservative: assume video clip has audio when probe unavailable
+
+  const probeCtx = new OfflineCtx(2, 128, 48000);
+  const checkedIds = new Set<string>();
+  for (const clip of audibleClips) {
+    if (!clip.mediaId || checkedIds.has(clip.mediaId)) continue;
+    checkedIds.add(clip.mediaId);
+    const blob = mediaBlobs[clip.mediaId];
+    if (!blob) continue;
+    try {
+      const ab = await blob.arrayBuffer();
+      const decoded = await probeCtx.decodeAudioData(ab.slice(0));
+      if (decoded.length > 0 && decoded.numberOfChannels > 0) {
+        return true;
+      }
+    } catch {
+      // Video clip has no audio stream
+    }
+  }
+  return false;
 }
 
 /**
  * Optimized Offline WebCodecs + mp4-muxer Export Pipeline:
  * - Frame-accurate offline compositing (not bound to 1x wall-clock playback)
+ * - Full project duration export (no arbitrary 600s truncation)
  * - Lazy-loaded MIT `mp4-muxer` (zero initial bundle overhead)
- * - Hardware-preferred H.264 VideoEncoder + OfflineAudioContext AAC AudioEncoder
- * - Static-frame reuse, ImageBitmap pre-decoding, bounded encoder queue backpressure
- * - Non-blocking periodic yields for responsive UI & immediate cancellation
+ * - H.264 VideoEncoder + chunked/streaming OfflineAudioContext AAC AudioEncoder
+ * - Never silently discards audio when AAC encoding is unavailable
+ * - Real ISO BMFF structural MP4 verification (ftyp + moov/mvhd/trak/stbl + mdat)
  */
 export async function renderProjectWithWebCodecs(
   options: WebCodecsRenderOptions
@@ -449,16 +920,11 @@ export async function renderProjectWithWebCodecs(
     throw new Error(capability.reason);
   }
 
-  const totalDuration = Math.max(
-    1,
-    Math.min(
-      600,
-      computeProjectDuration(
-        project.clips,
-        project.captions.map((c) => c.endTime)
-      )
-    )
-  );
+  const fullDuration = resolveExportDurationSec(project);
+  const totalDuration =
+    typeof options.maxBenchmarkDurationSec === 'number' && options.maxBenchmarkDurationSec > 0
+      ? Math.min(fullDuration, options.maxBenchmarkDurationSec)
+      : fullDuration;
   const totalFrames = Math.max(1, Math.round(totalDuration * outFps));
   const frameDurationUs = Math.round(1_000_000 / outFps);
 
@@ -480,6 +946,19 @@ export async function renderProjectWithWebCodecs(
       `Cannot export: missing source media for ${missingNames.slice(0, 3).join(', ')}. Relink missing files first.`
     );
   }
+
+  // Never silently discard audio when WebCodecs AAC encoding is unavailable
+  const audibleClips = getAudibleProjectClips(project, mediaBlobs);
+  const projectHasAudio = await probeHasDecodableAudioStream(audibleClips, mediaBlobs);
+  if (projectHasAudio && !capability.audioSupported && !options.allowSilentAudioFallback) {
+    throw new WebCodecsAudioUnavailableError(
+      'This browser lacks WebCodecs AAC audio encoding for MP4. Switch to Auto/MediaRecorder (or Cloud FFmpeg) to preserve your audio track instead of exporting silent video.'
+    );
+  }
+  const willEncodeAudio = projectHasAudio && capability.audioSupported;
+
+  // Free idle preview caches before starting export to maximize RAM headroom on mobile/low-memory devices
+  sharedResourceManager.releaseAllCaches();
 
   onProgress({
     status: 'processing',
@@ -546,11 +1025,7 @@ export async function renderProjectWithWebCodecs(
 
   if (signal.aborted) throw new DOMException('Render cancelled', 'AbortError');
 
-  // Offline audio mixdown (faster than real time) when AAC encoding is supported
-  const mixedAudio = capability.audioSupported
-    ? await renderOfflineAudioMix(project, mediaBlobs, totalDuration, 48000).catch(() => null)
-    : null;
-
+  const audioSampleRate = 48000;
   const target = new ArrayBufferTarget();
   const muxer = new Muxer({
     target,
@@ -559,11 +1034,11 @@ export async function renderProjectWithWebCodecs(
       width: outW,
       height: outH,
     },
-    audio: mixedAudio
+    audio: willEncodeAudio
       ? {
           codec: 'aac',
-          sampleRate: mixedAudio.sampleRate,
-          numberOfChannels: mixedAudio.numberOfChannels,
+          sampleRate: audioSampleRate,
+          numberOfChannels: 2,
         }
       : undefined,
     fastStart: 'in-memory',
@@ -599,7 +1074,7 @@ export async function renderProjectWithWebCodecs(
   });
 
   let audioEncoder: AudioEncoder | null = null;
-  if (mixedAudio && typeof AudioEncoder === 'function') {
+  if (willEncodeAudio && typeof AudioEncoder === 'function') {
     audioEncoder = new AudioEncoder({
       output: (chunk, meta) => {
         muxer.addAudioChunk(chunk, meta);
@@ -610,8 +1085,8 @@ export async function renderProjectWithWebCodecs(
     });
     audioEncoder.configure({
       codec: 'mp4a.40.2',
-      sampleRate: mixedAudio.sampleRate,
-      numberOfChannels: mixedAudio.numberOfChannels,
+      sampleRate: audioSampleRate,
+      numberOfChannels: 2,
       bitrate: (settings.audioBitrateKbps || 192) * 1000,
     });
   }
@@ -649,6 +1124,7 @@ export async function renderProjectWithWebCodecs(
         el.load();
       }
     }
+    mediaElements.clear();
     for (const bmp of createdBitmaps) {
       try {
         bmp.close();
@@ -656,9 +1132,11 @@ export async function renderProjectWithWebCodecs(
         // ignore
       }
     }
+    createdBitmaps.length = 0;
     for (const u of createdUrls) {
       URL.revokeObjectURL(u);
     }
+    createdUrls.length = 0;
   };
 
   try {
@@ -721,21 +1199,22 @@ export async function renderProjectWithWebCodecs(
         duration: frameDurationUs,
       });
 
-      // Memory-aware backpressure so low-RAM/Android devices never overflow encoder queues
-      while (videoEncoder.encodeQueueSize >= maxQueueDepth) {
-        if (signal.aborted) {
-          frame.close();
-          throw new DOMException('Render cancelled by user', 'AbortError');
+      try {
+        // Memory-aware backpressure so low-RAM/Android devices never overflow encoder queues
+        while (videoEncoder.encodeQueueSize >= maxQueueDepth) {
+          if (signal.aborted) {
+            throw new DOMException('Render cancelled by user', 'AbortError');
+          }
+          if (encoderError) {
+            throw encoderError;
+          }
+          await new Promise<void>((resolve) => setTimeout(resolve, 4));
         }
-        if (encoderError) {
-          frame.close();
-          throw encoderError;
-        }
-        await new Promise<void>((resolve) => setTimeout(resolve, 4));
-      }
 
-      videoEncoder.encode(frame, { keyFrame: frameIdx % keyFrameInterval === 0 });
-      frame.close();
+        videoEncoder.encode(frame, { keyFrame: frameIdx % keyFrameInterval === 0 });
+      } finally {
+        frame.close();
+      }
 
       // Periodic non-blocking yield so the editing UI and Cancel button never freeze
       if (frameIdx % yieldStride === 0) {
@@ -752,7 +1231,7 @@ export async function renderProjectWithWebCodecs(
         if (heap !== null && (peakHeapMB === null || heap > peakHeapMB)) {
           peakHeapMB = heap;
         }
-        const pct = Math.min(88, Math.max(6, Math.round(6 + ((frameIdx + 1) / totalFrames) * 82)));
+        const pct = Math.min(82, Math.max(6, Math.round(6 + ((frameIdx + 1) / totalFrames) * 76)));
         onProgress({
           status: 'processing',
           progress: pct,
@@ -764,61 +1243,51 @@ export async function renderProjectWithWebCodecs(
       }
     }
 
-    // Encode mixed audio track via WebCodecs AudioEncoder (planar f32) with microsecond sync
-    if (mixedAudio && audioEncoder && typeof AudioData === 'function') {
+    // Flush video encoder before chunked audio pass to release video encoder memory early
+    await videoEncoder.flush();
+    if (encoderError) throw encoderError;
+
+    // Stream chunked OfflineAudioContext segments into WebCodecs AAC encoder
+    let encodedAudioTrack = false;
+    if (willEncodeAudio && audioEncoder) {
       onProgress({
         status: 'processing',
-        progress: 90,
-        stage: 'Encoding synchronized AAC audio track',
+        progress: 84,
+        stage: 'Encoding synchronized AAC audio chunks (bounded RAM)',
         exportPipeline: 'webcodecs-mp4',
       });
-      const sampleRate = mixedAudio.sampleRate;
-      const channels = mixedAudio.numberOfChannels;
-      const chunkFrames = 4096;
-      const totalSamples = mixedAudio.length;
-
-      for (let offset = 0; offset < totalSamples; offset += chunkFrames) {
-        if (signal.aborted) {
-          throw new DOMException('Render cancelled by user', 'AbortError');
-        }
-        const framesInChunk = Math.min(chunkFrames, totalSamples - offset);
-        const planar = new Float32Array(framesInChunk * channels);
-        for (let ch = 0; ch < channels; ch++) {
-          const chData = mixedAudio.getChannelData(ch);
-          planar.set(chData.subarray(offset, offset + framesInChunk), ch * framesInChunk);
-        }
-        const audioData = new AudioData({
-          format: 'f32-planar',
-          sampleRate,
-          numberOfFrames: framesInChunk,
-          numberOfChannels: channels,
-          timestamp: Math.round((offset / sampleRate) * 1_000_000),
-          data: planar,
-        });
-        audioEncoder.encode(audioData);
-        audioData.close();
-
-        if (audioEncoder.encodeQueueSize > 8) {
-          await new Promise<void>((resolve) => setTimeout(resolve, 4));
-        }
-      }
+      encodedAudioTrack = await encodeChunkedOfflineAudioTrack({
+        audibleClips,
+        mediaBlobs,
+        totalDurationSec: totalDuration,
+        sampleRate: audioSampleRate,
+        audioEncoder,
+        signal,
+        onChunkProgress: (doneChunks, totalChunks) => {
+          const pct = Math.min(93, 84 + Math.round((doneChunks / Math.max(1, totalChunks)) * 9));
+          onProgress({
+            status: 'processing',
+            progress: pct,
+            stage: `Encoding AAC audio chunk ${doneChunks}/${totalChunks}`,
+            exportPipeline: 'webcodecs-mp4',
+          });
+        },
+      });
       await audioEncoder.flush();
+      if (encoderError) throw encoderError;
     }
 
     onProgress({
       status: 'verifying',
-      progress: 95,
-      stage: 'Flushing H.264 stream & muxing MP4 container',
+      progress: 96,
+      stage: 'Finalizing & validating MP4 container structure',
       exportPipeline: 'webcodecs-mp4',
     });
-
-    await videoEncoder.flush();
-    if (encoderError) throw encoderError;
 
     muxer.finalize();
     const buffer = target.buffer;
     const outputBlob = new Blob([buffer], { type: 'video/mp4' });
-    await verifyMp4BlobContainer(outputBlob);
+    await verifyMp4BlobContainer(outputBlob, { expectAudio: encodedAudioTrack });
 
     const totalTimeMs = Math.max(1, Math.round(performance.now() - exportStartMs));
     const avgRenderFps = Number(((totalFrames * 1000) / totalTimeMs).toFixed(1));
@@ -828,10 +1297,14 @@ export async function renderProjectWithWebCodecs(
       peakHeapMB = finalHeap;
     }
 
-    const codecLabel =
+    // Honest acceleration label: never claim guaranteed hardware encoding from "prefer-hardware"
+    const accelHint =
       capability.hardwareAcceleration === 'prefer-hardware'
-        ? `H.264 WebCodecs HW (${capability.videoCodecString})${mixedAudio ? ' + AAC' : ''}`
-        : `H.264 WebCodecs (${capability.videoCodecString})${mixedAudio ? ' + AAC' : ''}`;
+        ? 'hw-preferred'
+        : capability.hardwareAcceleration === 'prefer-software'
+          ? 'software'
+          : 'auto';
+    const codecLabel = `H.264 WebCodecs (${capability.videoCodecString} · ${accelHint})${encodedAudioTrack ? ' + AAC' : ''}`;
 
     const safeSlug = (project.name || 'frameforge_export').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48);
     const fileName = `${safeSlug}_${settings.resolution}_${outFps}fps.mp4`;
@@ -840,6 +1313,9 @@ export async function renderProjectWithWebCodecs(
     const noticeParts: string[] = [];
     if (settings.videoCodec === 'h265' || settings.format === 'mov') {
       noticeParts.push('Local WebCodecs output uses H.264 MP4; use Cloud FFmpeg for native H.265/MOV.');
+    }
+    if (projectHasAudio && !encodedAudioTrack && options.allowSilentAudioFallback) {
+      noticeParts.push('Exported without audio as explicitly requested (browser lacks WebCodecs AAC).');
     }
     if (reusedStaticFrames > 0) {
       noticeParts.push(`Reused ${reusedStaticFrames} unchanged static frames to accelerate compositing.`);
@@ -872,7 +1348,7 @@ export async function renderProjectWithWebCodecs(
       fps: outFps,
       duration: Number(totalDuration.toFixed(2)),
       videoCodecLabel: codecLabel,
-      audioCodecLabel: mixedAudio ? 'AAC (mp4a.40.2)' : undefined,
+      audioCodecLabel: encodedAudioTrack ? 'AAC (mp4a.40.2)' : undefined,
       notice: noticeParts.length > 0 ? noticeParts.join(' ') : undefined,
       metrics,
     };

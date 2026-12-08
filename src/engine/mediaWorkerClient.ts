@@ -2,18 +2,24 @@
  * Managed Web Worker client for non-blocking MEDIUM media tasks
  * (audio waveform/beat extraction and OffscreenCanvas thumbnail encoding).
  * Gracefully falls back to main-thread async execution if Worker or OffscreenCanvas
- * is unsupported, and cleans up idle workers cleanly.
+ * is unsupported, supports AbortSignal cancellation without hanging promises,
+ * and cleans up idle/disposed workers cleanly.
  */
 
 interface PendingTask {
   resolve: (value: unknown) => void;
   reject: (reason?: unknown) => void;
   timer: ReturnType<typeof setTimeout>;
+  cleanupAbort?: () => void;
 }
 
 let workerInstance: Worker | null = null;
 let nextRequestId = 1;
 const pending = new Map<number, PendingTask>();
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === 'AbortError';
+}
 
 function getOrCreateWorker(): Worker | null {
   if (typeof Worker === 'undefined') return null;
@@ -26,6 +32,7 @@ function getOrCreateWorker(): Worker | null {
       if (!entry) return;
       pending.delete(id);
       clearTimeout(entry.timer);
+      entry.cleanupAbort?.();
       if (ok) {
         entry.resolve(result);
       } else {
@@ -53,6 +60,7 @@ export function disposeMediaWorker(): void {
   }
   for (const [, entry] of pending) {
     clearTimeout(entry.timer);
+    entry.cleanupAbort?.();
     entry.reject(new Error('Media worker terminated'));
   }
   pending.clear();
@@ -125,8 +133,13 @@ export function computeWaveformAndBeatsSync(
 export async function analyzePcmOffMainThread(
   channelData: Float32Array,
   sampleRate: number,
-  peakCount = 160
+  peakCount = 160,
+  signal?: AbortSignal
 ): Promise<{ waveform: number[]; beatMarkers: number[]; ranInWorker: boolean }> {
+  if (signal?.aborted) {
+    throw new DOMException('Audio analysis cancelled', 'AbortError');
+  }
+
   const worker = getOrCreateWorker();
   if (!worker) {
     const res = computeWaveformAndBeatsSync(channelData, sampleRate, peakCount);
@@ -140,25 +153,51 @@ export async function analyzePcmOffMainThread(
   const id = nextRequestId++;
   try {
     const result = (await new Promise<unknown>((resolve, reject) => {
+      const onAbort = () => {
+        const entry = pending.get(id);
+        if (!entry) return;
+        pending.delete(id);
+        clearTimeout(entry.timer);
+        reject(new DOMException('Audio analysis cancelled', 'AbortError'));
+      };
+      const cleanupAbort = signal
+        ? () => signal.removeEventListener('abort', onAbort)
+        : undefined;
+      if (signal) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
       const timer = setTimeout(() => {
         pending.delete(id);
+        cleanupAbort?.();
         reject(new Error('Audio worker timed out'));
       }, 15_000);
-      pending.set(id, { resolve, reject, timer });
-      worker.postMessage(
-        {
-          id,
-          type: 'analyze_pcm',
-          channelData: copy,
-          sampleRate,
-          peakCount,
-        },
-        [copy.buffer]
-      );
+
+      pending.set(id, { resolve, reject, timer, cleanupAbort });
+      try {
+        worker.postMessage(
+          {
+            id,
+            type: 'analyze_pcm',
+            channelData: copy,
+            sampleRate,
+            peakCount,
+          },
+          [copy.buffer]
+        );
+      } catch (postErr) {
+        pending.delete(id);
+        clearTimeout(timer);
+        cleanupAbort?.();
+        reject(postErr);
+      }
     })) as { waveform: number[]; beatMarkers: number[] };
 
     return { ...result, ranInWorker: true };
-  } catch {
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) {
+      throw new DOMException('Audio analysis cancelled', 'AbortError');
+    }
     const fallback = computeWaveformAndBeatsSync(channelData, sampleRate, peakCount);
     return { ...fallback, ranInWorker: false };
   }
@@ -168,39 +207,91 @@ export async function renderThumbnailOffMainThread(
   source: HTMLVideoElement | HTMLImageElement | HTMLCanvasElement,
   targetWidth = 240,
   targetHeight = 136,
-  quality = 0.72
+  quality = 0.72,
+  signal?: AbortSignal
 ): Promise<{ dataUrl: string; ranInWorker: boolean }> {
+  if (signal?.aborted) {
+    throw new DOMException('Thumbnail render cancelled', 'AbortError');
+  }
+
   const worker = getOrCreateWorker();
   if (
     worker &&
     typeof OffscreenCanvas !== 'undefined' &&
     typeof createImageBitmap === 'function'
   ) {
+    let bitmap: ImageBitmap | null = null;
     try {
-      const bitmap = await createImageBitmap(source);
+      bitmap = await createImageBitmap(source);
+      if (signal?.aborted) {
+        bitmap.close();
+        bitmap = null;
+        throw new DOMException('Thumbnail render cancelled', 'AbortError');
+      }
+      const transferredBitmap = bitmap;
       const id = nextRequestId++;
       const res = (await new Promise<unknown>((resolve, reject) => {
+        const onAbort = () => {
+          const entry = pending.get(id);
+          if (!entry) return;
+          pending.delete(id);
+          clearTimeout(entry.timer);
+          reject(new DOMException('Thumbnail render cancelled', 'AbortError'));
+        };
+        const cleanupAbort = signal
+          ? () => signal.removeEventListener('abort', onAbort)
+          : undefined;
+        if (signal) {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+
         const timer = setTimeout(() => {
           pending.delete(id);
+          cleanupAbort?.();
           reject(new Error('Thumbnail worker timed out'));
         }, 8_000);
-        pending.set(id, { resolve, reject, timer });
-        worker.postMessage(
-          {
-            id,
-            type: 'render_thumbnail',
-            bitmap,
-            targetWidth,
-            targetHeight,
-            quality,
-          },
-          [bitmap]
-        );
+
+        pending.set(id, { resolve, reject, timer, cleanupAbort });
+        try {
+          worker.postMessage(
+            {
+              id,
+              type: 'render_thumbnail',
+              bitmap: transferredBitmap,
+              targetWidth,
+              targetHeight,
+              quality,
+            },
+            [transferredBitmap]
+          );
+          // Ownership transferred to worker
+          bitmap = null;
+        } catch (postErr) {
+          pending.delete(id);
+          clearTimeout(timer);
+          cleanupAbort?.();
+          reject(postErr);
+        }
       })) as { dataUrl: string };
       return { dataUrl: res.dataUrl, ranInWorker: true };
-    } catch {
+    } catch (err) {
+      if (bitmap) {
+        try {
+          bitmap.close();
+        } catch {
+          // ignore
+        }
+        bitmap = null;
+      }
+      if (isAbortError(err) || signal?.aborted) {
+        throw new DOMException('Thumbnail render cancelled', 'AbortError');
+      }
       // Fallback below
     }
+  }
+
+  if (signal?.aborted) {
+    throw new DOMException('Thumbnail render cancelled', 'AbortError');
   }
 
   // Main-thread fallback

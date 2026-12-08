@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { FolderOpen, PanelLeftClose, SlidersHorizontal, WifiOff } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { useEditorStore } from './store/editorStore';
@@ -13,15 +13,26 @@ import { LeftSidebar } from './components/LeftSidebar';
 import { ViewportPreview } from './components/ViewportPreview';
 import { RightInspector } from './components/RightInspector';
 import { TimelinePanel } from './components/TimelinePanel';
-import { ExportModal } from './components/ExportModal';
-import { SettingsModal } from './components/SettingsModal';
-import { AccountModal } from './components/AccountModal';
 import { LowPerformanceBanner } from './components/LowPerformanceBanner';
-import { CloudBoostWizardModal } from './components/CloudBoostWizardModal';
-import { EffectPreviewPanel } from './components/EffectPreviewPanel';
 import { MobileHybridToolbar, type MobileSheetTarget } from './components/MobileHybridToolbar';
 import { disposeMediaWorker } from './engine/mediaWorkerClient';
 import { proxyMediaManager } from './engine/proxyManager';
+
+const ExportModal = React.lazy(() =>
+  import('./components/ExportModal').then((m) => ({ default: m.ExportModal }))
+);
+const SettingsModal = React.lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const AccountModal = React.lazy(() =>
+  import('./components/AccountModal').then((m) => ({ default: m.AccountModal }))
+);
+const CloudBoostWizardModal = React.lazy(() =>
+  import('./components/CloudBoostWizardModal').then((m) => ({ default: m.CloudBoostWizardModal }))
+);
+const EffectPreviewPanel = React.lazy(() =>
+  import('./components/EffectPreviewPanel').then((m) => ({ default: m.EffectPreviewPanel }))
+);
 
 type TabletDrawerMode = 'closed' | 'tools' | 'inspector';
 
@@ -56,6 +67,7 @@ function Workstation() {
   const hydrateCloudBoost = useCloudBoostStore((s) => s.hydrateCloudBoost);
   const refreshDeviceAssessment = useCloudBoostStore((s) => s.refreshDeviceAssessment);
   const openCloudBoostWizard = useCloudBoostStore((s) => s.openWizard);
+  const cloudBoostWizardOpen = useCloudBoostStore((s) => s.wizardOpen);
 
   const isOnline = useOnlineStatus();
   const layout = usePlatformLayout();
@@ -345,24 +357,26 @@ function Workstation() {
         </>
       )}
 
-      {/* Modals (mounted only when open so closed modals incur zero Zustand selector overhead) */}
-      {exportOpen && <ExportModal open={exportOpen} onClose={closeExport} />}
-      {settingsOpen && <SettingsModal open={settingsOpen} onClose={closeSettings} />}
-      {accountOpen && <AccountModal open={accountOpen} onClose={closeAccount} user={user} />}
-      {activeEffectPreviewId && (
-        <EffectPreviewPanel
-          effectId={activeEffectPreviewId}
-          deviceTier={deviceCapabilities?.deviceTier ?? 'MEDIUM'}
-          isMobile={isMobile}
-          onSelectEffectId={openEffectPreview}
-          onApply={(action, entry) => {
-            applyEffectRegistryAction(action, entry.name);
-            closeEffectPreview();
-          }}
-          onClose={closeEffectPreview}
-        />
-      )}
-      <CloudBoostWizardModal />
+      {/* Modals (lazy-loaded & mounted only when open to reduce initial bundle and selector overhead) */}
+      <Suspense fallback={null}>
+        {exportOpen && <ExportModal open={exportOpen} onClose={closeExport} />}
+        {settingsOpen && <SettingsModal open={settingsOpen} onClose={closeSettings} />}
+        {accountOpen && <AccountModal open={accountOpen} onClose={closeAccount} user={user} />}
+        {activeEffectPreviewId && (
+          <EffectPreviewPanel
+            effectId={activeEffectPreviewId}
+            deviceTier={deviceCapabilities?.deviceTier ?? 'MEDIUM'}
+            isMobile={isMobile}
+            onSelectEffectId={openEffectPreview}
+            onApply={(action, entry) => {
+              applyEffectRegistryAction(action, entry.name);
+              closeEffectPreview();
+            }}
+            onClose={closeEffectPreview}
+          />
+        )}
+        {cloudBoostWizardOpen && <CloudBoostWizardModal />}
+      </Suspense>
 
       {/* Offline Mode Indicator */}
       {!isOnline && (

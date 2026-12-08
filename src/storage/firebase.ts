@@ -1,35 +1,74 @@
-import { initializeApp } from 'firebase/app';
-import {
-  GoogleAuthProvider,
-  getAuth,
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  type User,
-} from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocFromServer,
-  getDocs,
-  getFirestore,
-  limit,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
+import type { FirebaseApp } from 'firebase/app';
+import type { Auth, GoogleAuthProvider, User } from 'firebase/auth';
+import type { Firestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type { ProjectData } from '../types/project';
 import { computeProjectDuration } from '../engine/timebase';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
-const googleProvider = new GoogleAuthProvider();
+interface FirebaseAuthRuntime {
+  app: FirebaseApp;
+  auth: Auth;
+  googleProvider: GoogleAuthProvider;
+  onAuthStateChanged: typeof import('firebase/auth').onAuthStateChanged;
+  signInWithPopup: typeof import('firebase/auth').signInWithPopup;
+  signOut: typeof import('firebase/auth').signOut;
+}
+
+interface FirebaseFirestoreRuntime {
+  db: Firestore;
+  mod: typeof import('firebase/firestore');
+}
+
+let authRuntimePromise: Promise<FirebaseAuthRuntime> | null = null;
+let authRuntimeResolved: FirebaseAuthRuntime | null = null;
+let firestoreRuntimePromise: Promise<FirebaseFirestoreRuntime> | null = null;
+let connectionTested = false;
+
+async function loadFirebaseAuthRuntime(): Promise<FirebaseAuthRuntime> {
+  if (authRuntimeResolved) return authRuntimeResolved;
+  if (!authRuntimePromise) {
+    authRuntimePromise = Promise.all([import('firebase/app'), import('firebase/auth')]).then(
+      ([appMod, authMod]) => {
+        const app = appMod.getApps().length > 0 ? appMod.getApps()[0] : appMod.initializeApp(firebaseConfig);
+        const auth = authMod.getAuth(app);
+        const googleProvider = new authMod.GoogleAuthProvider();
+        const runtime: FirebaseAuthRuntime = {
+          app,
+          auth,
+          googleProvider,
+          onAuthStateChanged: authMod.onAuthStateChanged,
+          signInWithPopup: authMod.signInWithPopup,
+          signOut: authMod.signOut,
+        };
+        authRuntimeResolved = runtime;
+        return runtime;
+      }
+    );
+  }
+  return authRuntimePromise;
+}
+
+async function loadFirestoreRuntime(): Promise<FirebaseFirestoreRuntime> {
+  if (!firestoreRuntimePromise) {
+    firestoreRuntimePromise = Promise.all([loadFirebaseAuthRuntime(), import('firebase/firestore')]).then(
+      ([authRuntime, fsMod]) => {
+        const db = fsMod.getFirestore(authRuntime.app, firebaseConfig.firestoreDatabaseId);
+        if (!connectionTested) {
+          connectionTested = true;
+          void fsMod
+            .getDocFromServer(fsMod.doc(db, 'test', 'connection'))
+            .catch((error: unknown) => {
+              if (error instanceof Error && error.message.includes('the client is offline')) {
+                console.error('Please check your Firebase configuration.');
+              }
+            });
+        }
+        return { db, mod: fsMod };
+      }
+    );
+  }
+  return firestoreRuntimePromise;
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -62,16 +101,17 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  const currentUser = authRuntimeResolved?.auth.currentUser;
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: currentUser?.uid,
+      email: currentUser?.email,
+      emailVerified: currentUser?.emailVerified,
+      isAnonymous: currentUser?.isAnonymous,
+      tenantId: currentUser?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        currentUser?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -83,35 +123,45 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
-void testConnection();
-
 export function subscribeToAuth(callback: (user: User | null) => void): () => void {
-  return onAuthStateChanged(auth, callback);
+  let cancelled = false;
+  let unsubscribeInner: (() => void) | null = null;
+
+  void loadFirebaseAuthRuntime()
+    .then((rt) => {
+      if (cancelled) return;
+      unsubscribeInner = rt.onAuthStateChanged(rt.auth, callback);
+    })
+    .catch(() => {
+      if (!cancelled) callback(null);
+    });
+
+  return () => {
+    cancelled = true;
+    unsubscribeInner?.();
+  };
 }
 
 export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
+  const rt = await loadFirebaseAuthRuntime();
+  const result = await rt.signInWithPopup(rt.auth, rt.googleProvider);
   await ensureUserProfile(result.user);
   return result.user;
 }
 
 export async function signOutUser(): Promise<void> {
-  await signOut(auth);
+  const rt = await loadFirebaseAuthRuntime();
+  await rt.signOut(rt.auth);
 }
 
 export async function getFirebaseIdToken(forceRefresh = false): Promise<string | null> {
-  const user = auth.currentUser;
-  if (!user) return null;
+  if (!authRuntimeResolved && !authRuntimePromise) {
+    return null;
+  }
   try {
+    const rt = authRuntimeResolved ?? (await authRuntimePromise);
+    const user = rt?.auth.currentUser;
+    if (!user) return null;
     return await user.getIdToken(forceRefresh);
   } catch {
     return null;
@@ -120,19 +170,20 @@ export async function getFirebaseIdToken(forceRefresh = false): Promise<string |
 
 export async function ensureUserProfile(user: User): Promise<void> {
   const profilePath = `users/${user.uid}`;
-  const ref = doc(db, 'users', user.uid);
+  const { db, mod } = await loadFirestoreRuntime();
+  const ref = mod.doc(db, 'users', user.uid);
   try {
-    const snap = await getDoc(ref);
+    const snap = await mod.getDoc(ref);
     if (!snap.exists()) {
-      await setDoc(ref, {
+      await mod.setDoc(ref, {
         uid: user.uid,
         displayName: (user.displayName || 'Creator').slice(0, 120),
         email: (user.email || 'user@example.com').slice(0, 254),
         defaultFps: 30,
         defaultAspectRatio: '16:9',
         defaultPreviewQuality: 'half',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: mod.serverTimestamp(),
+        updatedAt: mod.serverTimestamp(),
       });
     }
   } catch (error) {
@@ -153,14 +204,16 @@ export interface CloudProjectSummary {
 }
 
 export async function saveProjectToCloud(project: ProjectData): Promise<void> {
-  const user = auth.currentUser;
+  const rt = await loadFirebaseAuthRuntime();
+  const user = rt.auth.currentUser;
   if (!user) {
     throw new Error('Sign in with Google to sync projects to the cloud.');
   }
 
+  const { db, mod } = await loadFirestoreRuntime();
   const cleanId = project.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   const docPath = `projects/${cleanId}`;
-  const ref = doc(db, 'projects', cleanId);
+  const ref = mod.doc(db, 'projects', cleanId);
   const durationSec = Math.min(7200, Math.max(0, Number(computeProjectDuration(project.clips).toFixed(2))));
 
   // Store compact non-destructive timeline state (never raw media blobs)
@@ -181,9 +234,9 @@ export async function saveProjectToCloud(project: ProjectData): Promise<void> {
   };
 
   try {
-    const existing = await getDoc(ref);
+    const existing = await mod.getDoc(ref);
     if (existing.exists()) {
-      await updateDoc(ref, {
+      await mod.updateDoc(ref, {
         name: project.name.slice(0, 120) || 'Untitled Project',
         fps: Math.max(12, Math.min(120, project.fps)),
         width: Math.max(128, Math.min(4096, project.width)),
@@ -192,10 +245,10 @@ export async function saveProjectToCloud(project: ProjectData): Promise<void> {
         clipCount: Math.min(500, project.clips.length),
         durationSec,
         timeline: timelineMap,
-        updatedAt: serverTimestamp(),
+        updatedAt: mod.serverTimestamp(),
       });
     } else {
-      await setDoc(ref, {
+      await mod.setDoc(ref, {
         id: cleanId,
         ownerId: user.uid,
         name: project.name.slice(0, 120) || 'Untitled Project',
@@ -206,8 +259,8 @@ export async function saveProjectToCloud(project: ProjectData): Promise<void> {
         clipCount: Math.min(500, project.clips.length),
         durationSec,
         timeline: timelineMap,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        createdAt: mod.serverTimestamp(),
+        updatedAt: mod.serverTimestamp(),
       });
     }
   } catch (error) {
@@ -216,12 +269,14 @@ export async function saveProjectToCloud(project: ProjectData): Promise<void> {
 }
 
 export async function listCloudProjects(): Promise<CloudProjectSummary[]> {
-  const user = auth.currentUser;
+  const rt = await loadFirebaseAuthRuntime();
+  const user = rt.auth.currentUser;
   if (!user) return [];
+  const { db, mod } = await loadFirestoreRuntime();
   const pathStr = 'projects';
   try {
-    const q = query(collection(db, pathStr), where('ownerId', '==', user.uid), limit(30));
-    const snap = await getDocs(q);
+    const q = mod.query(mod.collection(db, pathStr), mod.where('ownerId', '==', user.uid), mod.limit(30));
+    const snap = await mod.getDocs(q);
     return snap.docs.map((d) => {
       const data = d.data();
       return {
@@ -242,11 +297,13 @@ export async function listCloudProjects(): Promise<CloudProjectSummary[]> {
 }
 
 export async function deleteCloudProject(projectId: string): Promise<void> {
-  const user = auth.currentUser;
+  const rt = await loadFirebaseAuthRuntime();
+  const user = rt.auth.currentUser;
   if (!user) return;
+  const { db, mod } = await loadFirestoreRuntime();
   const docPath = `projects/${projectId}`;
   try {
-    await deleteDoc(doc(db, 'projects', projectId));
+    await mod.deleteDoc(mod.doc(db, 'projects', projectId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, docPath);
   }
