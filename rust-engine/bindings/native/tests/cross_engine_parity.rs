@@ -5,11 +5,11 @@ use ff_core::{ProjectData, TimelineClip, TimelineTrack};
 use ff_native::{dispatch_timeline_json, native_capabilities};
 use ff_render::build_frame_render_plan;
 use ff_timeline::{
-    TrimEdge, compute_speed_ramp_multiplier, evaluate_clip_at_local_time, insert_clip_with_ripple,
+    compute_speed_ramp_multiplier, evaluate_clip_at_local_time, insert_clip_with_ripple,
     overwrite_clip_on_track, ripple_delete_clips, seconds_to_timecode, snap_to_frame,
-    split_clip_at_time, trim_clip_bounds,
+    split_clip_at_time, trim_clip_bounds, TrimEdge,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 const PARITY_FIXTURES_JSON: &str = include_str!("../../../../src/engine/parityFixtures.json");
 
@@ -120,8 +120,14 @@ fn shared_fixtures_split_trim_ripple_overwrite_and_keyframes_match_ts() {
     assert!((right.start_time - exp["rightStartTime"].as_f64().unwrap()).abs() <= time_tol);
     assert!((right.duration - exp["rightDuration"].as_f64().unwrap()).abs() <= time_tol);
     assert!((right.source_in - exp["rightSourceIn"].as_f64().unwrap()).abs() <= time_tol);
-    assert_eq!(left.keyframes.len(), exp["leftKeyframeCount"].as_u64().unwrap() as usize);
-    assert_eq!(right.keyframes.len(), exp["rightKeyframeCount"].as_u64().unwrap() as usize);
+    assert_eq!(
+        left.keyframes.len(),
+        exp["leftKeyframeCount"].as_u64().unwrap() as usize
+    );
+    assert_eq!(
+        right.keyframes.len(),
+        exp["rightKeyframeCount"].as_u64().unwrap() as usize
+    );
     assert!(
         (right.keyframes[0].time - exp["rightFirstKeyframeTime"].as_f64().unwrap()).abs()
             <= time_tol
@@ -177,7 +183,11 @@ fn shared_fixtures_split_trim_ripple_overwrite_and_keyframes_match_ts() {
     // 3. Ripple delete, insert ripple, and overwrite
     let inserted = insert_clip_with_ripple(&[left.clone(), right.clone()], left.clone(), fps);
     assert_eq!(inserted.len(), 3);
-    let after_ripple = ripple_delete_clips(&[left.clone(), right.clone()], &[left.id.clone()], fps);
+    let after_ripple = ripple_delete_clips(
+        &[left.clone(), right.clone()],
+        std::slice::from_ref(&left.id),
+        fps,
+    );
     assert_eq!(after_ripple.len(), 1);
     assert!((after_ripple[0].start_time - left.start_time).abs() <= time_tol);
 
@@ -185,7 +195,7 @@ fn shared_fixtures_split_trim_ripple_overwrite_and_keyframes_match_ts() {
     mid_overlay.id = "ovr_mid".into();
     mid_overlay.start_time = 2.0;
     mid_overlay.duration = 1.0;
-    let overwritten = overwrite_clip_on_track(&[clip.clone()], mid_overlay, fps);
+    let overwritten = overwrite_clip_on_track(std::slice::from_ref(&clip), mid_overlay, fps);
     assert_eq!(overwritten.len(), 3);
 
     // 4. Keyframes (linear, easeIn, easeOut, easeInOut, cubic bezier, unsorted, bounds)
@@ -267,4 +277,117 @@ fn shared_fixtures_split_trim_ripple_overwrite_and_keyframes_match_ts() {
         assert_eq!(entry["renderSupported"], false);
         assert_eq!(entry["supportedEngines"], json!(["ts-pro"]));
     }
+}
+
+#[test]
+fn native_capability_contract_matches_implemented_commands() {
+    let caps = native_capabilities();
+    assert!(caps.supports_timeline_math);
+    assert!(caps.supports_keyframe_eval);
+    assert!(caps.supports_render_plan);
+    assert!(caps.supports_effect_validation);
+    assert!(caps.supports_export_plan);
+    assert!(!caps.supports_audio_envelope);
+    assert!(!caps.supports_wasm_threads);
+
+    let clip_json = json!({
+        "id": "clip_cap_1",
+        "mediaId": "m1",
+        "kind": "video",
+        "name": "CapClip.mp4",
+        "trackId": "trk_1",
+        "startTime": 0.0,
+        "duration": 4.0,
+        "sourceIn": 0.0,
+        "sourceOut": 4.0,
+        "effects": [],
+        "keyframes": []
+    });
+
+    let project_json = json!({
+        "id": "proj_cap",
+        "name": "Capability Contract",
+        "fps": 30.0,
+        "width": 1920,
+        "height": 1080,
+        "aspectRatio": "16:9",
+        "previewQuality": "adaptive",
+        "backgroundColor": "#000000",
+        "tracks": [{
+            "id": "trk_1",
+            "name": "V1",
+            "type": "video",
+            "locked": false,
+            "visible": true,
+            "muted": false,
+            "solo": false,
+            "height": 54.0,
+            "order": 1
+        }],
+        "clips": [clip_json],
+        "beatMarkers": [],
+        "captions": [],
+        "createdAt": 0,
+        "updatedAt": 0
+    });
+
+    // 1. supports_timeline_math
+    let snap_resp: Value = serde_json::from_str(
+        &dispatch_timeline_json(
+            &json!({ "op": "snap_to_frame", "seconds": 1.01, "fps": 30.0 }).to_string(),
+        )
+        .expect("snap_to_frame must succeed"),
+    )
+    .unwrap();
+    assert_eq!(snap_resp["ok"], true);
+
+    // 2. supports_keyframe_eval
+    let eval_resp: Value = serde_json::from_str(
+        &dispatch_timeline_json(
+            &json!({ "op": "evaluate_clip", "clip": clip_json, "local_time": 1.0 }).to_string(),
+        )
+        .expect("evaluate_clip must succeed"),
+    )
+    .unwrap();
+    assert_eq!(eval_resp["ok"], true);
+
+    // 3. supports_render_plan
+    let render_resp: Value = serde_json::from_str(
+        &dispatch_timeline_json(
+            &json!({ "op": "build_frame_plan", "project": project_json, "playhead_time": 1.0 })
+                .to_string(),
+        )
+        .expect("build_frame_plan must succeed"),
+    )
+    .unwrap();
+    assert_eq!(render_resp["ok"], true);
+
+    // 4. supports_effect_validation
+    let fx_resp: Value = serde_json::from_str(
+        &dispatch_timeline_json(&json!({ "op": "supported_effects" }).to_string())
+            .expect("supported_effects must succeed"),
+    )
+    .unwrap();
+    assert_eq!(fx_resp["ok"], true);
+
+    // 5. supports_export_plan
+    let export_resp: Value = serde_json::from_str(
+        &dispatch_timeline_json(
+            &json!({
+                "op": "build_export_plan",
+                "project": project_json,
+                "fps": 30,
+                "bitrate_mbps": 8.0
+            })
+            .to_string(),
+        )
+        .expect("build_export_plan must succeed"),
+    )
+    .unwrap();
+    assert_eq!(export_resp["ok"], true);
+    assert_eq!(export_resp["result"]["totalFrames"], 120);
+
+    // 6. Unadvertised / unsupported operations fail cleanly
+    let unsupported = dispatch_timeline_json(&json!({ "op": "audio_envelope" }).to_string());
+    assert!(unsupported.is_err());
 }

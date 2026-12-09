@@ -44,6 +44,7 @@ function makeUnavailableRustStatus(): RustBridgeStatus {
 }
 
 function makeVerifiedRustStatus(target: 'rust-native' | 'rust-wasm'): RustBridgeStatus {
+  const isNative = target === 'rust-native';
   const caps: RustEngineCapabilities = {
     engineId: target,
     protocolVersion: '1.0.0',
@@ -52,9 +53,9 @@ function makeVerifiedRustStatus(target: 'rust-native' | 'rust-wasm'): RustBridge
     supportsTimelineMath: true,
     supportsKeyframeEval: true,
     supportsRenderPlan: true,
-    supportsEffectValidation: true,
+    supportsEffectValidation: isNative,
     supportsAudioEnvelope: false,
-    supportsExportPlan: true,
+    supportsExportPlan: isNative,
     supportsWasmThreads: false,
   };
   return {
@@ -299,3 +300,98 @@ test('runDualEngineBenchmark returns real local measurements without mutating pr
   assert.equal(bench.measurements.evictedEntries, 40);
   assert.equal(JSON.stringify(project), before);
 });
+
+test('Capability contract: WASM truthfully reports unsupported ops, falls back cleanly to TS Pro, and keeps ordinary editing ops working', async () => {
+  const wasmCaps = makeVerifiedRustStatus('rust-wasm').capabilities!;
+  const nativeCaps = makeVerifiedRustStatus('rust-native').capabilities!;
+
+  // Native supports export planning & effect validation; WASM truthfully declares them unsupported.
+  assert.equal(nativeCaps.supportsExportPlan, true);
+  assert.equal(nativeCaps.supportsEffectValidation, true);
+  assert.equal(wasmCaps.supportsExportPlan, false);
+  assert.equal(wasmCaps.supportsEffectValidation, false);
+  assert.equal(wasmCaps.supportsTimelineMath, true);
+  assert.equal(wasmCaps.supportsKeyframeEval, true);
+  assert.equal(wasmCaps.supportsRenderPlan, true);
+
+  const dispatchedOps: string[] = [];
+  const wasmAdapter: RustBridgeAdapter = {
+    target: 'rust-wasm',
+    getInfo: async () => wasmCaps,
+    dispatchTimelineJson: async (payloadJson) => {
+      const cmd = JSON.parse(payloadJson) as {
+        op: string;
+        seconds?: number;
+        fps?: number;
+        clip?: TimelineClip;
+        split_time?: number;
+        new_id?: string;
+      };
+      dispatchedOps.push(cmd.op);
+      if (cmd.op === 'snap_to_frame') {
+        return JSON.stringify({
+          ok: true,
+          engine: 'rust-wasm',
+          result: snapToFrame(cmd.seconds ?? 0, cmd.fps ?? 30),
+        });
+      }
+      if (cmd.op === 'split_clip' && cmd.clip) {
+        return JSON.stringify({
+          ok: true,
+          engine: 'rust-wasm',
+          result: splitClipAtTime(cmd.clip, cmd.split_time ?? 1, cmd.fps ?? 30, cmd.new_id ?? 'r'),
+        });
+      }
+      throw new Error(`Unsupported WASM op: ${cmd.op}`);
+    },
+  };
+
+  const bridge = new RustEngineBridge();
+  const status = await bridge.setCustomAdapter(wasmAdapter);
+  assert.equal(status.available, true);
+  assert.equal(status.verifiedSelfTest, true);
+  assert.equal(status.capabilities?.supportsExportPlan, false);
+  assert.equal(status.capabilities?.supportsEffectValidation, false);
+
+  const project = createInitialProject('Capability Test');
+  const clip = makeSampleClip('c_cap');
+  project.clips = [clip];
+
+  // 1. Unsupported export plan on WASM falls back cleanly to TS Pro without hitting the WASM dispatcher.
+  dispatchedOps.length = 0;
+  const exportPlanFb = await bridge.executeWithFallback(
+    { op: 'build_export_plan', project, fps: 30, bitrate_mbps: 8 },
+    () => ({ totalFrames: 180, engine: 'ts-pro-fallback' }),
+    true
+  );
+  assert.equal(exportPlanFb.engineUsed, 'ts-pro');
+  assert.equal(exportPlanFb.fallbackTriggered, true);
+  assert.equal(exportPlanFb.result.totalFrames, 180);
+  assert.match(exportPlanFb.errorMessage ?? '', /not supported by rust-wasm/);
+  assert.deepEqual(dispatchedOps, []);
+
+  // 2. Unsupported effect validation on WASM also falls back cleanly to TS Pro.
+  const fxFb = await bridge.executeWithFallback(
+    { op: 'supported_effects' },
+    () => EFFECT_REGISTRY.map((e) => e.id),
+    true
+  );
+  assert.equal(fxFb.engineUsed, 'ts-pro');
+  assert.equal(fxFb.fallbackTriggered, true);
+  assert.ok(fxFb.result.length >= 60);
+  assert.deepEqual(dispatchedOps, []);
+
+  // 3. Ordinary editing operations continue working seamlessly on WASM right after fallback.
+  const splitOk = await bridge.executeWithFallback(
+    { op: 'split_clip', clip, split_time: 2.0, fps: 30, new_id: 'c_cap_right' },
+    () => splitClipAtTime(clip, 2.0, 30, 'c_cap_right'),
+    true
+  );
+  assert.equal(splitOk.engineUsed, 'rust-wasm');
+  assert.equal(splitOk.fallbackTriggered, false);
+  assert.equal(splitOk.result?.[1].id, 'c_cap_right');
+  assert.deepEqual(dispatchedOps, ['split_clip']);
+  assert.equal(bridge.getStatus().available, true);
+  assert.equal(bridge.getStatus().lastError, null);
+});
+

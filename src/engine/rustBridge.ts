@@ -69,7 +69,38 @@ export type RustTimelineCommand =
   | { op: 'overwrite_clip'; clips: TimelineClip[]; new_clip: TimelineClip; fps: number }
   | { op: 'evaluate_clip'; clip: TimelineClip; local_time: number }
   | { op: 'build_frame_plan'; project: ProjectData; playhead_time: number }
-  | { op: 'detect_static_span'; project: ProjectData; prev_time_sec: number; next_time_sec: number };
+  | { op: 'detect_static_span'; project: ProjectData; prev_time_sec: number; next_time_sec: number }
+  | { op: 'build_export_plan'; project: ProjectData; fps: number; bitrate_mbps: number }
+  | { op: 'supported_effects' };
+
+export function isCommandSupportedByCapabilities(
+  op: RustTimelineCommand['op'],
+  capabilities: RustEngineCapabilities | null
+): boolean {
+  if (!capabilities) return false;
+  switch (op) {
+    case 'snap_to_frame':
+    case 'compute_project_duration':
+    case 'find_snap_time':
+    case 'split_clip':
+    case 'trim_clip':
+    case 'ripple_delete':
+    case 'insert_ripple':
+    case 'overwrite_clip':
+      return capabilities.supportsTimelineMath;
+    case 'evaluate_clip':
+      return capabilities.supportsKeyframeEval;
+    case 'build_frame_plan':
+    case 'detect_static_span':
+      return capabilities.supportsRenderPlan;
+    case 'build_export_plan':
+      return capabilities.supportsExportPlan;
+    case 'supported_effects':
+      return capabilities.supportsEffectValidation;
+    default:
+      return false;
+  }
+}
 
 export interface RustBridgeAdapter {
   target: RustEngineTarget;
@@ -82,7 +113,9 @@ interface TauriInternalsLike {
 }
 
 interface WasmModuleLike {
-  default?: () => Promise<unknown>;
+  default?: (moduleOrPath?: {
+    module_or_path: string | URL | Response | BufferSource | WebAssembly.Module;
+  }) => Promise<unknown>;
   ff_engine_info?: () => string;
   ff_dispatch_timeline_json?: (payload: string) => string;
 }
@@ -284,51 +317,65 @@ export class RustEngineBridge {
         }
       }
 
-      // 2. Try optional pre-built WebAssembly package in browser/PWA without breaking when absent
+      // 2. Try optional pre-built WebAssembly package in browser/PWA without breaking when absent.
+      // Fetch JS glue and import via Blob URL with an explicit binary URL so Vite dev never
+      // attempts to transform /public/wasm/ff_wasm.js as a source module.
       if (wasmSupported && typeof window !== 'undefined' && typeof fetch === 'function') {
         try {
-          const wasmUrl = '/wasm/ff_wasm.js';
-          const headRes = await fetch(wasmUrl, { method: 'HEAD' });
-          const contentType = headRes.headers.get('content-type') || '';
+          const jsUrl = new URL('/wasm/ff_wasm.js', window.location.origin).href;
+          const wasmBinaryUrl = new URL('/wasm/ff_wasm_bg.wasm', window.location.origin).href;
+          const jsRes = await fetch(jsUrl);
+          const contentType = jsRes.headers.get('content-type') || '';
           const isJs =
-            headRes.ok &&
+            jsRes.ok &&
             (contentType.includes('javascript') || contentType.includes('ecmascript'));
           if (isJs) {
-            const mod = (await import(/* @vite-ignore */ wasmUrl)) as WasmModuleLike;
-            if (typeof mod.default === 'function') {
-              await mod.default();
-            }
-            if (typeof mod.ff_engine_info === 'function' && typeof mod.ff_dispatch_timeline_json === 'function') {
-              const info = JSON.parse(mod.ff_engine_info()) as unknown;
-              if (isValidCapabilities(info, 'rust-wasm')) {
-                const dispatchFn = mod.ff_dispatch_timeline_json;
-                const candidate: RustBridgeAdapter = {
-                  target: 'rust-wasm',
-                  getInfo: async () => info,
-                  dispatchTimelineJson: async (payloadJson) => dispatchFn(payloadJson),
-                };
-                const selfTestPassed = await verifyAdapterRoundTrip(candidate);
-                if (selfTestPassed) {
-                  this.adapter = candidate;
-                  this.status = {
-                    available: true,
+            const jsSource = await jsRes.text();
+            if (!jsSource.trimStart().startsWith('<')) {
+              const blobUrl = URL.createObjectURL(
+                new Blob([jsSource], { type: 'text/javascript' })
+              );
+              let mod: WasmModuleLike;
+              try {
+                mod = (await import(/* @vite-ignore */ blobUrl)) as WasmModuleLike;
+              } finally {
+                URL.revokeObjectURL(blobUrl);
+              }
+              if (typeof mod.default === 'function') {
+                await mod.default({ module_or_path: wasmBinaryUrl });
+              }
+              if (typeof mod.ff_engine_info === 'function' && typeof mod.ff_dispatch_timeline_json === 'function') {
+                const info = JSON.parse(mod.ff_engine_info()) as unknown;
+                if (isValidCapabilities(info, 'rust-wasm')) {
+                  const dispatchFn = mod.ff_dispatch_timeline_json;
+                  const candidate: RustBridgeAdapter = {
                     target: 'rust-wasm',
-                    wasmSupportedInBrowser: true,
-                    tauriNativeDetected: Boolean(tauriInvoke),
-                    capabilities: info,
-                    verifiedSelfTest: true,
-                    executedRustOps: this.status.executedRustOps,
-                    lastExecutedOp: this.status.lastExecutedOp,
-                    lastExecutedEngine: this.status.lastExecutedEngine,
-                    reason: `WebAssembly Rust Lite bridge v${info.protocolVersion} verified (live UI & compositing remain TypeScript Pro).`,
-                    lastError: null,
-                    probedAt: Date.now(),
+                    getInfo: async () => info,
+                    dispatchTimelineJson: async (payloadJson) => dispatchFn(payloadJson),
                   };
-                  return this.getStatus();
+                  const selfTestPassed = await verifyAdapterRoundTrip(candidate);
+                  if (selfTestPassed) {
+                    this.adapter = candidate;
+                    this.status = {
+                      available: true,
+                      target: 'rust-wasm',
+                      wasmSupportedInBrowser: true,
+                      tauriNativeDetected: Boolean(tauriInvoke),
+                      capabilities: info,
+                      verifiedSelfTest: true,
+                      executedRustOps: this.status.executedRustOps,
+                      lastExecutedOp: this.status.lastExecutedOp,
+                      lastExecutedEngine: this.status.lastExecutedEngine,
+                      reason: `WebAssembly Rust Lite bridge v${info.protocolVersion} verified (live UI & compositing remain TypeScript Pro).`,
+                      lastError: null,
+                      probedAt: Date.now(),
+                    };
+                    return this.getStatus();
+                  }
+                  lastProbeError = 'WebAssembly Rust self-test returned unexpected output.';
+                } else {
+                  lastProbeError = 'WebAssembly Rust capabilities payload failed schema validation.';
                 }
-                lastProbeError = 'WebAssembly Rust self-test returned unexpected output.';
-              } else {
-                lastProbeError = 'WebAssembly Rust capabilities payload failed schema validation.';
               }
             }
           }
@@ -382,6 +429,24 @@ export class RustEngineBridge {
     const start = performance.now();
 
     if (preferRust && this.adapter && this.status.available && this.status.verifiedSelfTest) {
+      if (!isCommandSupportedByCapabilities(command.op, this.status.capabilities)) {
+        const fbStart = performance.now();
+        const result = tsFallback();
+        const reason = `Operation "${command.op}" is not supported by ${this.adapter.target} capabilities`;
+        this.status = {
+          ...this.status,
+          lastExecutedOp: command.op,
+          lastExecutedEngine: 'ts-pro',
+        };
+        return {
+          result,
+          engineUsed: 'ts-pro',
+          elapsedMs: performance.now() - fbStart,
+          fallbackTriggered: true,
+          errorMessage: reason,
+        };
+      }
+
       try {
         const raw = await this.adapter.dispatchTimelineJson(JSON.stringify(command));
         const parsed = JSON.parse(raw) as { ok?: unknown; engine?: unknown; result?: T };

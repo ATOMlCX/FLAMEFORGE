@@ -30,7 +30,9 @@ pub fn validate_media_descriptor(media: &MediaDescriptor) -> EngineResult<()> {
         return Err(EngineError::InvalidArgument("media id is empty".into()));
     }
     if media.duration_sec < 0.0 || !media.duration_sec.is_finite() {
-        return Err(EngineError::InvalidArgument("invalid media duration".into()));
+        return Err(EngineError::InvalidArgument(
+            "invalid media duration".into(),
+        ));
     }
     if media.width > 16384 || media.height > 16384 {
         let msg = "media dimensions exceed 16K safety limit".to_string();

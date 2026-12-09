@@ -1,7 +1,7 @@
 //! Frame graph planner and transition envelope solver mirroring `src/engine/compositor.ts`.
 
 use ff_core::{ProjectData, TimelineClip};
-use ff_timeline::{EvaluatedClipState, compute_speed_ramp_multiplier, evaluate_clip_at_local_time};
+use ff_timeline::{compute_speed_ramp_multiplier, evaluate_clip_at_local_time, EvaluatedClipState};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -150,12 +150,95 @@ pub fn build_frame_render_plan(project: &ProjectData, playhead_time: f64) -> Fra
     }
 
     // Higher track order renders behind (bottom-to-top) matching compositor.ts
-    layers.sort_by(|a, b| b.track_order.cmp(&a.track_order));
+    layers.sort_by_key(|a| std::cmp::Reverse(a.track_order));
 
     FrameRenderPlan {
         playhead_time,
         width: project.width,
         height: project.height,
         layers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_core::{AudioProps, ColorGrade, SpeedProps, TimelineTrack, TransformProps};
+
+    fn make_track(id: &str, order: i32) -> TimelineTrack {
+        TimelineTrack {
+            id: id.into(),
+            name: id.into(),
+            track_type: "video".into(),
+            locked: false,
+            visible: true,
+            muted: false,
+            solo: false,
+            height: 54.0,
+            order,
+            extra: Default::default(),
+        }
+    }
+
+    fn make_clip(id: &str, track_id: &str) -> TimelineClip {
+        TimelineClip {
+            id: id.into(),
+            media_id: Some("m1".into()),
+            kind: "video".into(),
+            name: id.into(),
+            track_id: track_id.into(),
+            start_time: 0.0,
+            duration: 5.0,
+            source_in: 0.0,
+            source_out: 5.0,
+            group_id: None,
+            transform: TransformProps::default(),
+            speed: SpeedProps::default(),
+            color: ColorGrade::default(),
+            effects: vec![],
+            transition_in: None,
+            transition_out: None,
+            keyframes: vec![],
+            audio: AudioProps::default(),
+            text: None,
+            sticker: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn build_frame_render_plan_sorts_layers_by_descending_track_order() {
+        let project = ProjectData {
+            id: "p_order".into(),
+            name: "Order Test".into(),
+            fps: 30.0,
+            width: 1920,
+            height: 1080,
+            aspect_ratio: "16:9".into(),
+            preview_quality: "adaptive".into(),
+            background_color: "#000000".into(),
+            tracks: vec![
+                make_track("t_mid", 1),
+                make_track("t_top", 0),
+                make_track("t_bot", 3),
+            ],
+            clips: vec![
+                make_clip("c_mid", "t_mid"),
+                make_clip("c_top", "t_top"),
+                make_clip("c_bot", "t_bot"),
+            ],
+            beat_markers: vec![],
+            captions: vec![],
+            caption_style: None,
+            created_at: 0,
+            updated_at: 0,
+            cloud_synced_at: None,
+            schema_version: Some(1),
+            extra: Default::default(),
+        };
+
+        let plan = build_frame_render_plan(&project, 1.0);
+        let ordered_ids: Vec<&str> = plan.layers.iter().map(|l| l.clip_id.as_str()).collect();
+        assert_eq!(ordered_ids, vec!["c_bot", "c_mid", "c_top"]);
     }
 }

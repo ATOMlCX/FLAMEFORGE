@@ -75,6 +75,7 @@ function createParityReferenceRustAdapter(target: 'rust-native' | 'rust-wasm' = 
   dispatchedOps: string[];
 } {
   const dispatchedOps: string[] = [];
+  const isNative = target === 'rust-native';
   const caps: RustEngineCapabilities = {
     engineId: target,
     protocolVersion: '1.0.0',
@@ -83,9 +84,9 @@ function createParityReferenceRustAdapter(target: 'rust-native' | 'rust-wasm' = 
     supportsTimelineMath: true,
     supportsKeyframeEval: true,
     supportsRenderPlan: true,
-    supportsEffectValidation: true,
+    supportsEffectValidation: isNative,
     supportsAudioEnvelope: false,
-    supportsExportPlan: true,
+    supportsExportPlan: isNative,
     supportsWasmThreads: false,
   };
 

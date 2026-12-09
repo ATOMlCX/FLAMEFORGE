@@ -28,6 +28,16 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm run security:scan
+      - name: Install stable Rust toolchain (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify Rust formatting, tests & Clippy (locked)
+        run: |
+          cargo fmt --manifest-path rust-engine/Cargo.toml --all -- --check
+          cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+          cargo test --manifest-path rust-engine/Cargo.toml --workspace --locked
+          cargo clippy --manifest-path rust-engine/Cargo.toml --workspace --all-targets --locked -- -D warnings
 
   publish-tauri:
     needs: security-gate

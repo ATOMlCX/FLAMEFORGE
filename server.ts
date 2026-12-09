@@ -1429,6 +1429,30 @@ export class ErrorOverlay extends HTMLElement {}
       });
     }
 
+    // Serve pre-built WASM assets from public/wasm directly so Vite dev middleware
+    // never treats /wasm/ff_wasm.js as an imported source module and always serves
+    // proper application/wasm MIME headers for streaming instantiation.
+    const publicWasmDir = path.resolve(process.cwd(), 'public', 'wasm');
+    const servePublicWasm = express.static(publicWasmDir, {
+      setHeaders: (staticRes, filePath) => {
+        if (filePath.endsWith('.wasm')) {
+          staticRes.setHeader('Content-Type', 'application/wasm');
+        } else if (filePath.endsWith('.js')) {
+          staticRes.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        }
+        staticRes.setHeader('Cache-Control', 'no-cache');
+      },
+    });
+    app.use('/wasm', (req, res) => {
+      if (!fs.existsSync(publicWasmDir)) {
+        res.status(404).end();
+        return;
+      }
+      servePublicWasm(req, res, () => {
+        res.status(404).end();
+      });
+    });
+
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');

@@ -43,11 +43,7 @@ fn cmp_f64(a: f64, b: f64) -> Ordering {
 }
 
 pub fn snap_to_frame(seconds: f64, fps: f64) -> f64 {
-    let safe_fps = if fps.is_finite() {
-        fps.max(1.0)
-    } else {
-        30.0
-    };
+    let safe_fps = if fps.is_finite() { fps.max(1.0) } else { 30.0 };
     let clamped = if seconds.is_finite() {
         seconds.max(0.0)
     } else {
@@ -377,12 +373,24 @@ pub fn overwrite_clip_on_track(
         }
 
         if ex_start < new_start && ex_end > new_start {
-            result.push(trim_clip_bounds(existing, TrimEdge::Right, new_start, fps, None));
+            result.push(trim_clip_bounds(
+                existing,
+                TrimEdge::Right,
+                new_start,
+                fps,
+                None,
+            ));
             continue;
         }
 
         if ex_start < new_end && ex_end > new_end {
-            result.push(trim_clip_bounds(existing, TrimEdge::Left, new_end, fps, None));
+            result.push(trim_clip_bounds(
+                existing,
+                TrimEdge::Left,
+                new_end,
+                fps,
+                None,
+            ));
         }
     }
 
@@ -412,12 +420,10 @@ pub fn evaluate_cubic_bezier(x: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 
         return 1.0;
     }
 
-    let sample_x = |t: f64| {
-        ((1.0 - 3.0 * x2 + 3.0 * x1) * t + (3.0 * x2 - 6.0 * x1)) * t * t + 3.0 * x1 * t
-    };
-    let sample_y = |t: f64| {
-        ((1.0 - 3.0 * y2 + 3.0 * y1) * t + (3.0 * y2 - 6.0 * y1)) * t * t + 3.0 * y1 * t
-    };
+    let sample_x =
+        |t: f64| ((1.0 - 3.0 * x2 + 3.0 * x1) * t + (3.0 * x2 - 6.0 * x1)) * t * t + 3.0 * x1 * t;
+    let sample_y =
+        |t: f64| ((1.0 - 3.0 * y2 + 3.0 * y1) * t + (3.0 * y2 - 6.0 * y1)) * t * t + 3.0 * y1 * t;
     let sample_dx = |t: f64| {
         (3.0 * (1.0 - 3.0 * x2 + 3.0 * x1) * t + 2.0 * (3.0 * x2 - 6.0 * x1)) * t + 3.0 * x1
     };
