@@ -144,8 +144,10 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(({ hideRail = 
         const blob = await recorderRef.current?.stop();
         setIsRecording(false);
         if (blob) {
-          await importRecordedAudioBlob(blob);
-          showToast('success', 'Voiceover recorded and placed on audio track');
+          const recordedAsset = await importRecordedAudioBlob(blob);
+          if (recordedAsset) {
+            showToast('success', 'Voiceover recorded and placed on audio track');
+          }
         }
       } catch (err) {
         setIsRecording(false);

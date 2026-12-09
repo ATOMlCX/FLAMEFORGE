@@ -56,10 +56,22 @@ import {
 import type { CloudBoostTaskCategory } from './src/cloudboost/types';
 import type { AIAutomationMode, ExportSettings, ProjectData } from './src/types/project';
 
+function readCliArg(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  const prefix = `${flag}=`;
+  const eqArg = process.argv.find((arg) => arg.startsWith(prefix));
+  return eqArg ? eqArg.slice(prefix.length) : undefined;
+}
+
+const cliPort = Number(readCliArg('--port'));
 const PORT =
   process.env.NODE_ENV === 'production'
     ? Number(process.env.PORT) || 3000
-    : Number(process.env.DEV_PORT) || 3000;
+    : (Number.isFinite(cliPort) && cliPort > 0 ? cliPort : Number(process.env.DEV_PORT) || 3000);
+const HOST = readCliArg('--host')?.trim() || '0.0.0.0';
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', parseTrustProxyConfig(process.env.TRUST_PROXY));
@@ -1355,6 +1367,7 @@ async function startServer() {
   const isProd = validatedAuth.isProduction;
   const httpServer = http.createServer(app);
 
+  let viteServer: { close: () => Promise<void> } | null = null;
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
@@ -1365,6 +1378,7 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    viteServer = vite;
 
     if (hmrDisabled) {
       // Vite 8 still injects /@vite/client even when hmr/ws are false; serve a
@@ -1462,9 +1476,32 @@ export class ErrorOverlay extends HTMLElement {}
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`FrameForge Studio server listening on http://0.0.0.0:${PORT}`);
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceExit = setTimeout(() => process.exit(0), 2000);
+    forceExit.unref();
+    httpServer.close(() => {
+      void (viteServer ? viteServer.close() : Promise.resolve()).finally(() => {
+        process.exit(0);
+      });
+    });
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+
+  httpServer.on('error', (err) => {
+    console.error(`FrameForge Studio server failed to bind ${HOST}:${PORT}:`, err);
+    process.exit(1);
+  });
+
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`FrameForge Studio server listening on http://${HOST}:${PORT}`);
   });
 }
 
-void startServer();
+startServer().catch((err) => {
+  console.error('FrameForge Studio server failed to start:', err);
+  process.exit(1);
+});

@@ -328,27 +328,32 @@ export class ProxyMediaManager {
     this.activeObjectUrls.set(mediaId, objectUrl);
   }
 
-  revokeProxyUrl(mediaId: string): void {
+  revokeProxyUrl(mediaId: string): string | undefined {
     const prev = this.activeObjectUrls.get(mediaId);
     if (prev) {
-      URL.revokeObjectURL(prev);
       this.activeObjectUrls.delete(mediaId);
+      URL.revokeObjectURL(prev);
+      return prev;
     }
+    return undefined;
   }
 
-  revokeAllProxyUrls(): void {
+  revokeAllProxyUrls(alreadyRevokedUrls?: Iterable<string>): void {
+    const excluded = new Set(alreadyRevokedUrls ?? []);
     for (const url of this.activeObjectUrls.values()) {
-      URL.revokeObjectURL(url);
+      if (!excluded.has(url)) {
+        URL.revokeObjectURL(url);
+      }
     }
     this.activeObjectUrls.clear();
   }
 
-  cancelMedia(mediaId: string): void {
+  cancelMedia(mediaId: string): string | undefined {
     this.queue = this.queue.filter((item) => item.asset.id !== mediaId);
     if (this.activeMediaId === mediaId && this.activeAbort) {
       this.activeAbort.abort();
     }
-    this.revokeProxyUrl(mediaId);
+    return this.revokeProxyUrl(mediaId);
   }
 
   cancelAll(): void {
@@ -359,26 +364,24 @@ export class ProxyMediaManager {
   }
 
   /**
-   * Restores a valid cached proxy from IndexedDB if its sourceFingerprint matches.
-   * Automatically deletes & invalidates stale proxies when source media has changed.
+   * Loads a valid cached proxy blob from IndexedDB without allocating a Blob URL
+   * or mutating `activeObjectUrls`, allowing callers (such as project switching)
+   * to stage URLs safely and only register them once commit succeeds.
    */
-  async restoreCachedProxy(
+  async loadValidCachedProxyBlob(
     asset: MediaAsset
-  ): Promise<{ proxyObjectUrl: string; status: ProxyAssetStatus } | null> {
+  ): Promise<{ blob: Blob; status: ProxyAssetStatus } | null> {
     const fingerprint = asset.sourceFingerprint || computeMediaFingerprint(asset);
     const cached = await loadLocalProxyBlob(asset.id);
     if (!cached) return null;
 
     if (!isProxyCacheValid(cached.sourceFingerprint, fingerprint)) {
       await deleteLocalProxyBlob(asset.id);
-      this.revokeProxyUrl(asset.id);
       return null;
     }
 
-    const proxyObjectUrl = URL.createObjectURL(cached.blob);
-    this.registerProxyUrl(asset.id, proxyObjectUrl);
     return {
-      proxyObjectUrl,
+      blob: cached.blob,
       status: {
         mediaId: asset.id,
         state: 'ready',
@@ -390,6 +393,27 @@ export class ProxyMediaManager {
         reason: `Loaded cached ${cached.resolution} proxy from IndexedDB (original untouched).`,
         updatedAt: Date.now(),
       },
+    };
+  }
+
+  /**
+   * Restores a valid cached proxy from IndexedDB if its sourceFingerprint matches.
+   * Automatically deletes & invalidates stale proxies when source media has changed.
+   */
+  async restoreCachedProxy(
+    asset: MediaAsset
+  ): Promise<{ proxyObjectUrl: string; status: ProxyAssetStatus } | null> {
+    const valid = await this.loadValidCachedProxyBlob(asset);
+    if (!valid) {
+      this.revokeProxyUrl(asset.id);
+      return null;
+    }
+
+    const proxyObjectUrl = URL.createObjectURL(valid.blob);
+    this.registerProxyUrl(asset.id, proxyObjectUrl);
+    return {
+      proxyObjectUrl,
+      status: valid.status,
     };
   }
 
@@ -451,35 +475,46 @@ export class ProxyMediaManager {
             });
             try {
               const cloudProxy = await requestCloudPreviewProxy(job.asset.serverMediaId);
-              if (abort.signal.aborted) continue;
-              const fetched = await fetch(cloudProxy.proxyUrl, { signal: abort.signal });
-              if (fetched.ok) {
-                const proxyBlob = await fetched.blob();
-                await saveLocalProxyBlob({
-                  mediaId: job.asset.id,
-                  projectId: job.projectId,
-                  sourceFingerprint: fingerprint,
-                  resolution: '480p',
-                  source: 'free-cloud-ffmpeg',
-                  mimeType: proxyBlob.type || 'video/mp4',
-                  blob: proxyBlob,
-                  sizeBytes: proxyBlob.size,
-                });
-                const proxyUrl = URL.createObjectURL(proxyBlob);
-                this.registerProxyUrl(job.asset.id, proxyUrl);
-                job.onStatus({
-                  mediaId: job.asset.id,
-                  state: 'ready',
-                  progress: 100,
-                  resolution: '480p',
-                  source: 'free-cloud-ffmpeg',
-                  sizeBytes: proxyBlob.size,
-                  sourceFingerprint: fingerprint,
-                  reason: '480p editing proxy cached in IndexedDB (original used for export).',
-                  updatedAt: Date.now(),
-                });
-                job.onReady(proxyUrl, '480p', fingerprint);
-                continue;
+              const transientCloudBlobUrl = cloudProxy.proxyUrl.startsWith('blob:')
+                ? cloudProxy.proxyUrl
+                : null;
+              try {
+                if (abort.signal.aborted) continue;
+                const fetched = await fetch(cloudProxy.proxyUrl, { signal: abort.signal });
+                if (fetched.ok) {
+                  const proxyBlob = await fetched.blob();
+                  if (abort.signal.aborted) continue;
+                  await saveLocalProxyBlob({
+                    mediaId: job.asset.id,
+                    projectId: job.projectId,
+                    sourceFingerprint: fingerprint,
+                    resolution: '480p',
+                    source: 'free-cloud-ffmpeg',
+                    mimeType: proxyBlob.type || 'video/mp4',
+                    blob: proxyBlob,
+                    sizeBytes: proxyBlob.size,
+                  });
+                  if (abort.signal.aborted) continue;
+                  const proxyUrl = URL.createObjectURL(proxyBlob);
+                  this.registerProxyUrl(job.asset.id, proxyUrl);
+                  job.onStatus({
+                    mediaId: job.asset.id,
+                    state: 'ready',
+                    progress: 100,
+                    resolution: '480p',
+                    source: 'free-cloud-ffmpeg',
+                    sizeBytes: proxyBlob.size,
+                    sourceFingerprint: fingerprint,
+                    reason: '480p editing proxy cached in IndexedDB (original used for export).',
+                    updatedAt: Date.now(),
+                  });
+                  job.onReady(proxyUrl, '480p', fingerprint);
+                  continue;
+                }
+              } finally {
+                if (transientCloudBlobUrl) {
+                  URL.revokeObjectURL(transientCloudBlobUrl);
+                }
               }
             } catch {
               // Gracefully fall back to local browser proxy generation below
@@ -531,6 +566,9 @@ export class ProxyMediaManager {
             }
           );
 
+          if (abort.signal.aborted) {
+            continue;
+          }
           await saveLocalProxyBlob({
             mediaId: job.asset.id,
             projectId: job.projectId,
@@ -541,6 +579,9 @@ export class ProxyMediaManager {
             blob: localProxy.blob,
             sizeBytes: localProxy.blob.size,
           });
+          if (abort.signal.aborted) {
+            continue;
+          }
 
           const proxyObjectUrl = URL.createObjectURL(localProxy.blob);
           this.registerProxyUrl(job.asset.id, proxyObjectUrl);

@@ -59,6 +59,7 @@ import {
   loadLocalSetting,
   loadProjectMediaBlobs,
   loadRecoverySnapshot,
+  replaceLocalMediaBlobTransactional,
   saveLocalMediaBlob,
   saveLocalProject,
   saveLocalSetting,
@@ -123,6 +124,18 @@ import {
   splitClipHybrid,
   trimClipHybrid,
 } from '../engine/hybridTimelineOps';
+import {
+  BlobUrlOwnershipTracker,
+  isBlobObjectUrl,
+  runGenerateSampleMediaWorkflow,
+  runImportMediaFilesWorkflow,
+  runImportRecordedAudioWorkflow,
+  runRelinkMediaAssetWorkflow,
+  safeRevokeAssetBlobUrls,
+  type MediaImportResult,
+} from '../engine/mediaImportWorkflow';
+
+export type { MediaImportResult };
 
 export type LeftSidebarTab =
   | 'media'
@@ -259,9 +272,9 @@ interface EditorState {
   redo: () => void;
 
   // Media management
-  importMediaFiles: (files: FileList | File[]) => Promise<void>;
-  relinkMediaAsset: (missingMediaId: string, file: File) => Promise<void>;
-  importRecordedAudioBlob: (blob: Blob, name?: string) => Promise<void>;
+  importMediaFiles: (files: FileList | File[]) => Promise<MediaImportResult>;
+  relinkMediaAsset: (missingMediaId: string, file: File) => Promise<MediaAsset | null>;
+  importRecordedAudioBlob: (blob: Blob, name?: string) => Promise<MediaAsset | null>;
   generateSampleMedia: (variant?: 'cinematic' | 'neon_action' | 'studio_beat') => Promise<MediaAsset | null>;
   renameMediaAsset: (mediaId: string, newName: string) => Promise<void>;
   deleteMediaAsset: (mediaId: string) => Promise<void>;
@@ -483,6 +496,12 @@ export const useEditorStore = create<EditorState>((set, get) => {
   let lastCoalesceKey: string | null = null;
   let lastCoalesceTs = 0;
   let trimRequestSeq = 0;
+  let activeImportOps = 0;
+
+  const setImportingRefCounted = (importing: boolean) => {
+    activeImportOps = importing ? activeImportOps + 1 : Math.max(0, activeImportOps - 1);
+    set({ isImporting: activeImportOps > 0 });
+  };
 
   const commitProject = (
     updater: (prev: ProjectData) => ProjectData,
@@ -599,13 +618,16 @@ export const useEditorStore = create<EditorState>((set, get) => {
         (!state.cloudQuota || state.cloudQuota.canAcceptCloudProxy)
     );
 
+    const targetProjectId = state.project.id;
+
     proxyMediaManager.enqueue({
-      projectId: state.project.id,
+      projectId: targetProjectId,
       asset: { ...asset, sourceFingerprint: fingerprint },
       sourceBlob: blob,
       targetResolution: rec.targetResolution,
       preferCloudProxy,
       onStatus: (status) => {
+        if (get().project.id !== targetProjectId) return;
         set((s) => ({
           proxyStatuses: { ...s.proxyStatuses, [asset.id]: status },
         }));
@@ -632,6 +654,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
         }
       },
       onReady: (proxyObjectUrl, resolution, fp) => {
+        const current = get();
+        const existingAsset = current.mediaAssets.find((a) => a.id === asset.id);
+        const existingFp = existingAsset
+          ? existingAsset.sourceFingerprint || computeMediaFingerprint(existingAsset)
+          : null;
+        if (current.project.id !== targetProjectId || !existingAsset || existingFp !== fp) {
+          proxyMediaManager.revokeProxyUrl(asset.id);
+          return;
+        }
         set((s) => ({
           mediaAssets: s.mediaAssets.map((a) =>
             a.id === asset.id
@@ -644,11 +675,62 @@ export const useEditorStore = create<EditorState>((set, get) => {
   };
 
   const revokeMediaAssetsUrls = (assets: MediaAsset[]) => {
+    const alreadyRevoked: string[] = [];
     for (const a of assets) {
-      if (a.objectUrl) URL.revokeObjectURL(a.objectUrl);
-      if (a.proxyObjectUrl) URL.revokeObjectURL(a.proxyObjectUrl);
+      alreadyRevoked.push(...safeRevokeAssetBlobUrls(a));
     }
-    proxyMediaManager.revokeAllProxyUrls();
+    proxyMediaManager.revokeAllProxyUrls(alreadyRevoked);
+  };
+
+  const stageProjectMediaFromStorage = async (projectId: string) => {
+    const tracker = new BlobUrlOwnershipTracker();
+    try {
+      const storedMedia = await loadProjectMediaBlobs(projectId);
+      const assets: MediaAsset[] = [];
+      const blobs: Record<string, Blob> = {};
+      const restoredProxyStatuses: Record<string, ProxyAssetStatus> = {};
+
+      for (const item of storedMedia) {
+        const objectUrl = URL.createObjectURL(item.blob);
+        tracker.track(objectUrl);
+        const fp = item.asset.sourceFingerprint || computeMediaFingerprint(item.asset);
+        let proxyObjectUrl: string | undefined;
+        let proxyResolution = item.asset.proxyResolution;
+        if (item.asset.type === 'video') {
+          const cachedProxy = await proxyMediaManager.loadValidCachedProxyBlob({
+            ...item.asset,
+            sourceFingerprint: fp,
+          });
+          if (cachedProxy) {
+            proxyObjectUrl = URL.createObjectURL(cachedProxy.blob);
+            tracker.track(proxyObjectUrl);
+            proxyResolution = cachedProxy.status.resolution;
+            restoredProxyStatuses[item.asset.id] = cachedProxy.status;
+          }
+        }
+        assets.push({
+          ...item.asset,
+          sourceFingerprint: fp,
+          objectUrl,
+          proxyObjectUrl,
+          proxyResolution,
+        });
+        blobs[item.asset.id] = item.blob;
+      }
+
+      return { assets, blobs, restoredProxyStatuses, tracker };
+    } catch (err) {
+      tracker.revokeUnowned();
+      throw err;
+    }
+  };
+
+  const registerProjectProxyUrls = (assets: MediaAsset[]) => {
+    for (const a of assets) {
+      if (isBlobObjectUrl(a.proxyObjectUrl)) {
+        proxyMediaManager.registerProxyUrl(a.id, a.proxyObjectUrl);
+      }
+    }
   };
 
   return {
@@ -1120,10 +1202,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
       proxyMediaManager.cancelAll();
       await clearProjectProxyBlobs(projectId);
       set((state) => {
+        const alreadyRevoked = new Set<string>();
         for (const a of state.mediaAssets) {
-          if (a.proxyObjectUrl) URL.revokeObjectURL(a.proxyObjectUrl);
+          if (isBlobObjectUrl(a.proxyObjectUrl) && !alreadyRevoked.has(a.proxyObjectUrl)) {
+            alreadyRevoked.add(a.proxyObjectUrl);
+            URL.revokeObjectURL(a.proxyObjectUrl);
+          }
         }
-        proxyMediaManager.revokeAllProxyUrls();
+        proxyMediaManager.revokeAllProxyUrls(alreadyRevoked);
         return {
           mediaAssets: state.mediaAssets.map((a) => ({
             ...a,
@@ -1200,79 +1286,58 @@ export const useEditorStore = create<EditorState>((set, get) => {
           await saveLocalProject(activeProject);
         }
 
-        const storedMedia = await loadProjectMediaBlobs(activeProject.id);
-        const assets: MediaAsset[] = [];
-        const blobs: Record<string, Blob> = {};
-        const restoredProxyStatuses: Record<string, ProxyAssetStatus> = {};
-
-        for (const item of storedMedia) {
-          const objectUrl = URL.createObjectURL(item.blob);
-          const fp = item.asset.sourceFingerprint || computeMediaFingerprint(item.asset);
-          let proxyObjectUrl: string | undefined;
-          let proxyResolution = item.asset.proxyResolution;
-          if (item.asset.type === 'video') {
-            const cachedProxy = await proxyMediaManager.restoreCachedProxy({
-              ...item.asset,
-              sourceFingerprint: fp,
-            });
-            if (cachedProxy) {
-              proxyObjectUrl = cachedProxy.proxyObjectUrl;
-              proxyResolution = cachedProxy.status.resolution;
-              restoredProxyStatuses[item.asset.id] = cachedProxy.status;
-            }
-          }
-          assets.push({
-            ...item.asset,
-            sourceFingerprint: fp,
-            objectUrl,
-            proxyObjectUrl,
-            proxyResolution,
-          });
-          blobs[item.asset.id] = item.blob;
-        }
-
-        // Detect unsaved crash-recovery snapshot newer than last clean IndexedDB save
-        let pendingRecovery: { project: ProjectData; savedAt: number } | null = null;
+        const staged = await stageProjectMediaFromStorage(activeProject.id);
         try {
-          const idbRecovery = await loadRecoverySnapshot(activeProject.id);
-          const syncRecovery = readEmergencyRecoverySync();
-          const candidate =
-            syncRecovery &&
-            syncRecovery.project.id === activeProject.id &&
-            (!idbRecovery || syncRecovery.savedAt >= idbRecovery.savedAt)
-              ? syncRecovery
-              : idbRecovery
-                ? { project: idbRecovery.project, savedAt: idbRecovery.savedAt }
-                : null;
-          if (candidate && candidate.savedAt > (activeProject.updatedAt || 0) + 1200) {
-            pendingRecovery = candidate;
-          } else {
-            clearEmergencyRecoverySync();
-            void clearRecoverySnapshot(activeProject.id).catch(() => {});
+          // Detect unsaved crash-recovery snapshot newer than last clean IndexedDB save
+          let pendingRecovery: { project: ProjectData; savedAt: number } | null = null;
+          try {
+            const idbRecovery = await loadRecoverySnapshot(activeProject.id);
+            const syncRecovery = readEmergencyRecoverySync();
+            const candidate =
+              syncRecovery &&
+              syncRecovery.project.id === activeProject.id &&
+              (!idbRecovery || syncRecovery.savedAt >= idbRecovery.savedAt)
+                ? syncRecovery
+                : idbRecovery
+                  ? { project: idbRecovery.project, savedAt: idbRecovery.savedAt }
+                  : null;
+            if (candidate && candidate.savedAt > (activeProject.updatedAt || 0) + 1200) {
+              pendingRecovery = candidate;
+            } else {
+              clearEmergencyRecoverySync();
+              void clearRecoverySnapshot(activeProject.id).catch(() => {});
+            }
+          } catch {
+            // ignore recovery probe errors
           }
-        } catch {
-          // ignore recovery probe errors
-        }
 
-        const nextAdaptive = adaptiveController.setSetting(normalizedPreview);
-        set({
-          project: activeProject,
-          savedProjects: all.length > 0 ? all : [activeProject],
-          mediaAssets: assets,
-          mediaBlobs: blobs,
-          proxyStatuses: restoredProxyStatuses,
-          adaptivePreview: nextAdaptive,
-          pendingRecovery,
-          isHydrated: true,
-          saveStatus: 'saved',
-        });
+          const nextAdaptive = adaptiveController.setSetting(normalizedPreview);
+          const previousAssets = get().mediaAssets;
+          proxyMediaManager.cancelAll();
+          set({
+            project: activeProject,
+            savedProjects: all.length > 0 ? all : [activeProject],
+            mediaAssets: staged.assets,
+            mediaBlobs: staged.blobs,
+            proxyStatuses: staged.restoredProxyStatuses,
+            adaptivePreview: nextAdaptive,
+            pendingRecovery,
+            isHydrated: true,
+            saveStatus: 'saved',
+          });
+          staged.tracker.transferOwnership();
+          revokeMediaAssetsUrls(previousAssets);
+          registerProjectProxyUrls(staged.assets);
 
-        const missing = findMissingMediaAssets(activeProject, assets, blobs);
-        if (missing.length > 0) {
-          get().showToast(
-            'info',
-            `${missing.length} media file(s) need relinking in the Media bin.`
-          );
+          const missing = findMissingMediaAssets(activeProject, staged.assets, staged.blobs);
+          if (missing.length > 0) {
+            get().showToast(
+              'info',
+              `${missing.length} media file(s) need relinking in the Media bin.`
+            );
+          }
+        } finally {
+          staged.tracker.revokeUnowned();
         }
       } catch {
         set({ isHydrated: true });
@@ -1344,72 +1409,57 @@ export const useEditorStore = create<EditorState>((set, get) => {
         return { ok: false, error: parsed.error };
       }
 
-      proxyMediaManager.cancelAll();
-      revokeMediaAssetsUrls(get().mediaAssets);
-
       const restoredProject = parsed.project;
       await saveLocalProject(restoredProject);
       const all = await loadAllLocalProjects();
-      const storedMedia = await loadProjectMediaBlobs(restoredProject.id);
-      const assets: MediaAsset[] = [];
-      const blobs: Record<string, Blob> = {};
-      const restoredProxyStatuses: Record<string, ProxyAssetStatus> = {};
-
-      for (const item of storedMedia) {
-        const fp = item.asset.sourceFingerprint || computeMediaFingerprint(item.asset);
-        const cachedProxy =
-          item.asset.type === 'video'
-            ? await proxyMediaManager.restoreCachedProxy({ ...item.asset, sourceFingerprint: fp })
-            : null;
-        if (cachedProxy) restoredProxyStatuses[item.asset.id] = cachedProxy.status;
-        assets.push({
-          ...item.asset,
-          sourceFingerprint: fp,
-          objectUrl: URL.createObjectURL(item.blob),
-          proxyObjectUrl: cachedProxy?.proxyObjectUrl,
-          proxyResolution: cachedProxy?.status.resolution,
-        });
-        blobs[item.asset.id] = item.blob;
-      }
-
-      const nextAdaptive = adaptiveController.setSetting(
-        normalizePreviewQuality(restoredProject.previewQuality)
-      );
-      set({
-        project: restoredProject,
-        savedProjects: all,
-        mediaAssets: assets,
-        mediaBlobs: blobs,
-        proxyStatuses: restoredProxyStatuses,
-        adaptivePreview: nextAdaptive,
-        pendingRecovery: null,
-        selectedClipIds: [],
-        playheadTime: 0,
-        isPlaying: false,
-        historyPast: [],
-        historyFuture: [],
-        saveStatus: 'saved',
-      });
-
-      const missing = findMissingMediaAssets(restoredProject, assets, blobs);
-      if (missing.length > 0) {
-        get().showToast(
-          'info',
-          `Restored "${restoredProject.name}". Relink ${missing.length} local media file(s) in the Media bin.`
+      const staged = await stageProjectMediaFromStorage(restoredProject.id);
+      try {
+        const nextAdaptive = adaptiveController.setSetting(
+          normalizePreviewQuality(restoredProject.previewQuality)
         );
-      } else {
-        get().showToast('success', `Restored backup "${restoredProject.name}"`);
+        const previousAssets = get().mediaAssets;
+        proxyMediaManager.cancelAll();
+        set({
+          project: restoredProject,
+          savedProjects: all,
+          mediaAssets: staged.assets,
+          mediaBlobs: staged.blobs,
+          proxyStatuses: staged.restoredProxyStatuses,
+          adaptivePreview: nextAdaptive,
+          pendingRecovery: null,
+          selectedClipIds: [],
+          playheadTime: 0,
+          isPlaying: false,
+          historyPast: [],
+          historyFuture: [],
+          saveStatus: 'saved',
+        });
+        staged.tracker.transferOwnership();
+        revokeMediaAssetsUrls(previousAssets);
+        registerProjectProxyUrls(staged.assets);
+
+        const missing = findMissingMediaAssets(restoredProject, staged.assets, staged.blobs);
+        if (missing.length > 0) {
+          get().showToast(
+            'info',
+            `Restored "${restoredProject.name}". Relink ${missing.length} local media file(s) in the Media bin.`
+          );
+        } else {
+          get().showToast('success', `Restored backup "${restoredProject.name}"`);
+        }
+        return { ok: true, missingMediaCount: missing.length };
+      } finally {
+        staged.tracker.revokeUnowned();
       }
-      return { ok: true, missingMediaCount: missing.length };
     },
 
     createNewProject: async (name) => {
-      proxyMediaManager.cancelAll();
-      revokeMediaAssetsUrls(get().mediaAssets);
       const fresh = createInitialProject(name || `Untitled Project ${get().savedProjects.length + 1}`);
       await saveLocalProject(fresh);
       const all = await loadAllLocalProjects();
       const nextAdaptive = adaptiveController.setSetting('adaptive');
+      const previousAssets = get().mediaAssets;
+      proxyMediaManager.cancelAll();
       set({
         project: fresh,
         savedProjects: all,
@@ -1425,6 +1475,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         aiMessages: [],
         saveStatus: 'saved',
       });
+      revokeMediaAssetsUrls(previousAssets);
       get().showToast('success', `Created project "${fresh.name}"`);
     },
 
@@ -1432,52 +1483,38 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const all = await loadAllLocalProjects();
       const targetRaw = all.find((p) => p.id === projectId);
       if (!targetRaw) return;
-      proxyMediaManager.cancelAll();
-      revokeMediaAssetsUrls(get().mediaAssets);
       const normalizedPreview = normalizePreviewQuality(targetRaw.previewQuality);
       const target: ProjectData = { ...targetRaw, previewQuality: normalizedPreview };
       await saveLocalProject(target);
-      const storedMedia = await loadProjectMediaBlobs(target.id);
-      const assets: MediaAsset[] = [];
-      const blobs: Record<string, Blob> = {};
-      const restoredProxyStatuses: Record<string, ProxyAssetStatus> = {};
-      for (const item of storedMedia) {
-        const fp = item.asset.sourceFingerprint || computeMediaFingerprint(item.asset);
-        const cachedProxy =
-          item.asset.type === 'video'
-            ? await proxyMediaManager.restoreCachedProxy({ ...item.asset, sourceFingerprint: fp })
-            : null;
-        if (cachedProxy) restoredProxyStatuses[item.asset.id] = cachedProxy.status;
-        assets.push({
-          ...item.asset,
-          sourceFingerprint: fp,
-          objectUrl: URL.createObjectURL(item.blob),
-          proxyObjectUrl: cachedProxy?.proxyObjectUrl,
-          proxyResolution: cachedProxy?.status.resolution,
+      const staged = await stageProjectMediaFromStorage(target.id);
+      try {
+        const nextAdaptive = adaptiveController.setSetting(normalizedPreview);
+        const previousAssets = get().mediaAssets;
+        proxyMediaManager.cancelAll();
+        set({
+          project: target,
+          savedProjects: all,
+          mediaAssets: staged.assets,
+          mediaBlobs: staged.blobs,
+          proxyStatuses: staged.restoredProxyStatuses,
+          adaptivePreview: nextAdaptive,
+          selectedClipIds: [],
+          playheadTime: 0,
+          isPlaying: false,
+          historyPast: [],
+          historyFuture: [],
+          saveStatus: 'saved',
         });
-        blobs[item.asset.id] = item.blob;
+        staged.tracker.transferOwnership();
+        revokeMediaAssetsUrls(previousAssets);
+        registerProjectProxyUrls(staged.assets);
+        get().showToast('info', `Loaded "${target.name}"`);
+      } finally {
+        staged.tracker.revokeUnowned();
       }
-      const nextAdaptive = adaptiveController.setSetting(normalizedPreview);
-      set({
-        project: target,
-        savedProjects: all,
-        mediaAssets: assets,
-        mediaBlobs: blobs,
-        proxyStatuses: restoredProxyStatuses,
-        adaptivePreview: nextAdaptive,
-        selectedClipIds: [],
-        playheadTime: 0,
-        isPlaying: false,
-        historyPast: [],
-        historyFuture: [],
-        saveStatus: 'saved',
-      });
-      get().showToast('info', `Loaded "${target.name}"`);
     },
 
     loadCloudProjectData: async (projectData) => {
-      proxyMediaManager.cancelAll();
-      revokeMediaAssetsUrls(get().mediaAssets);
       const normalizedPreview = normalizePreviewQuality(projectData.previewQuality);
       const merged: ProjectData = {
         ...createInitialProject(projectData.name),
@@ -1487,42 +1524,32 @@ export const useEditorStore = create<EditorState>((set, get) => {
       };
       await saveLocalProject(merged);
       const all = await loadAllLocalProjects();
-      const storedMedia = await loadProjectMediaBlobs(merged.id);
-      const assets: MediaAsset[] = [];
-      const blobs: Record<string, Blob> = {};
-      const restoredProxyStatuses: Record<string, ProxyAssetStatus> = {};
-      for (const item of storedMedia) {
-        const fp = item.asset.sourceFingerprint || computeMediaFingerprint(item.asset);
-        const cachedProxy =
-          item.asset.type === 'video'
-            ? await proxyMediaManager.restoreCachedProxy({ ...item.asset, sourceFingerprint: fp })
-            : null;
-        if (cachedProxy) restoredProxyStatuses[item.asset.id] = cachedProxy.status;
-        assets.push({
-          ...item.asset,
-          sourceFingerprint: fp,
-          objectUrl: URL.createObjectURL(item.blob),
-          proxyObjectUrl: cachedProxy?.proxyObjectUrl,
-          proxyResolution: cachedProxy?.status.resolution,
+      const staged = await stageProjectMediaFromStorage(merged.id);
+      try {
+        const nextAdaptive = adaptiveController.setSetting(normalizedPreview);
+        const previousAssets = get().mediaAssets;
+        proxyMediaManager.cancelAll();
+        set({
+          project: merged,
+          savedProjects: all,
+          mediaAssets: staged.assets,
+          mediaBlobs: staged.blobs,
+          proxyStatuses: staged.restoredProxyStatuses,
+          adaptivePreview: nextAdaptive,
+          selectedClipIds: [],
+          playheadTime: 0,
+          isPlaying: false,
+          historyPast: [],
+          historyFuture: [],
+          saveStatus: 'saved',
         });
-        blobs[item.asset.id] = item.blob;
+        staged.tracker.transferOwnership();
+        revokeMediaAssetsUrls(previousAssets);
+        registerProjectProxyUrls(staged.assets);
+        get().showToast('success', `Loaded cloud project "${merged.name}"`);
+      } finally {
+        staged.tracker.revokeUnowned();
       }
-      const nextAdaptive = adaptiveController.setSetting(normalizedPreview);
-      set({
-        project: merged,
-        savedProjects: all,
-        mediaAssets: assets,
-        mediaBlobs: blobs,
-        proxyStatuses: restoredProxyStatuses,
-        adaptivePreview: nextAdaptive,
-        selectedClipIds: [],
-        playheadTime: 0,
-        isPlaying: false,
-        historyPast: [],
-        historyFuture: [],
-        saveStatus: 'saved',
-      });
-      get().showToast('success', `Loaded cloud project "${merged.name}"`);
     },
 
     deleteSavedProject: async (projectId) => {
@@ -1634,293 +1661,141 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     importMediaFiles: async (fileList) => {
       const files = Array.from(fileList);
-      if (files.length === 0) return;
-      set({ isImporting: true });
-
-      const importedAssets: MediaAsset[] = [];
-      const newBlobs: Record<string, Blob> = {};
-      const errors: string[] = [];
-
-      const codecSupport = probeBrowserCodecSupport();
-      for (const file of files) {
-        const compat = checkImportedMediaCompatibility(file.name, file.type, codecSupport);
-        if (!compat.supported) {
-          errors.push(compat.error || `"${file.name}" is not a supported format.`);
-          continue;
-        }
-        if (compat.warning) {
-          get().showToast('info', compat.warning);
-        }
-        const kind = classifyMediaType(file.name, file.type);
-        if (!kind) {
-          errors.push(`"${file.name}" is not a supported format (use MP4, MOV, WEBM, MP3, WAV, AAC, PNG, JPG, WEBP).`);
-          continue;
-        }
-
-        const mediaId = `med_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-        const objectUrl = URL.createObjectURL(file);
-
-        const localMeta = await generateThumbnailForFile(file, kind, objectUrl);
-        let waveform: number[] | undefined;
-        let beatMarkers: number[] | undefined;
-
-        if (kind === 'audio' || kind === 'video') {
-          const analysis = await analyzeAudioBlob(file, 140);
-          if (analysis.waveform.length > 0) waveform = analysis.waveform;
-          if (analysis.beatMarkers.length > 0) beatMarkers = analysis.beatMarkers;
-        }
-
-        // Hybrid Media Upload Policy:
-        // - LOCAL MODE: Keep footage 100% local in IndexedDB with zero silent cloud uploads!
-        // - CLOUD MODE (Mobile / Weak PC / Cloud Override): Use resumable chunked upload + generate 480p proxy for videos.
-        let serverMediaId: string | undefined;
-        let serverUrl: string | undefined;
-        let proxyUrl: string | undefined;
-        let fps = 30;
-        let duration = localMeta.duration;
-        let width = localMeta.width;
-        let height = localMeta.height;
-
-        const activeMode = get().hybridResolution?.activeMode ?? 'local';
-        const quota = get().cloudQuota;
-        const canUploadToFreeCloud = !quota || quota.canAcceptCloudUpload;
-        const shouldUploadNow =
-          activeMode === 'cloud' &&
-          canUploadToFreeCloud &&
-          (typeof navigator === 'undefined' || navigator.onLine);
-
-        if (shouldUploadNow) {
-          try {
-            const uploaded = await resumableUploadMediaBlob(mediaId, file, file.name, file.type);
-            serverMediaId = uploaded.serverMediaId;
-            serverUrl = uploaded.serverUrl;
-            if (uploaded.quota) get().setCloudQuota(uploaded.quota);
-            if (uploaded.duration > 0) duration = uploaded.duration;
-            if (uploaded.width > 0) width = uploaded.width;
-            if (uploaded.height > 0) height = uploaded.height;
-            if (uploaded.fps > 0) fps = uploaded.fps;
-
-            if (kind === 'video' && serverMediaId && (!uploaded.quota || uploaded.quota.canAcceptCloudProxy)) {
-              try {
-                const proxy = await requestCloudPreviewProxy(serverMediaId);
-                proxyUrl = proxy.proxyUrl;
-                if (proxy.quota) get().setCloudQuota(proxy.quota);
-              } catch (proxyErr) {
-                if (proxyErr instanceof CloudQuotaExceededError && proxyErr.quota) {
-                  get().setCloudQuota(proxyErr.quota);
-                }
-              }
-            }
-          } catch (uploadErr) {
-            if (uploadErr instanceof CloudQuotaExceededError) {
-              if (uploadErr.quota) get().setCloudQuota(uploadErr.quota);
-              get().showToast('info', `${uploadErr.message} Saved locally in IndexedDB.`);
-            }
-            // Keep working locally in IndexedDB if network upload or free quota cap hit
-          }
-        } else if (activeMode === 'cloud' && !canUploadToFreeCloud) {
-          get().showToast(
-            'info',
-            'Free cloud storage cap reached — media kept locally in IndexedDB (no paid fallback).'
-          );
-        }
-
-        const assetBase: MediaAsset = {
-          id: mediaId,
-          name: file.name,
-          type: kind,
-          mimeType: file.type || (kind === 'video' ? 'video/mp4' : kind === 'audio' ? 'audio/mpeg' : 'image/png'),
-          size: file.size,
-          duration: Math.max(0.5, Number(duration.toFixed(3))),
-          width,
-          height,
-          fps,
-          serverMediaId,
-          serverUrl,
-          proxyUrl,
-          objectUrl,
-          thumbnailUrl: localMeta.thumbnailUrl,
-          waveform,
-          beatMarkers,
-          createdAt: Date.now(),
-        };
-        const asset: MediaAsset = {
-          ...assetBase,
-          sourceFingerprint: computeMediaFingerprint(assetBase),
-        };
-
-        importedAssets.push(asset);
-        newBlobs[mediaId] = file;
-        await saveLocalMediaBlob(get().project.id, asset, file);
-      }
-
-      set((state) => ({
-        mediaAssets: [...importedAssets, ...state.mediaAssets],
-        mediaBlobs: { ...state.mediaBlobs, ...newBlobs },
-        isImporting: false,
-      }));
-
-      // Automatically schedule non-blocking background editing proxies when beneficial for this device
-      for (const asset of importedAssets) {
-        const blob = newBlobs[asset.id];
-        if (asset.type === 'video' && blob) {
+      return runImportMediaFilesWorkflow({
+        files,
+        setImporting: setImportingRefCounted,
+        getProjectId: () => get().project.id,
+        getActiveMode: () => get().hybridResolution?.activeMode ?? 'local',
+        getCloudQuota: () => get().cloudQuota,
+        setCloudQuota: (quota) => get().setCloudQuota(quota),
+        isOnline: () => typeof navigator === 'undefined' || navigator.onLine,
+        probeCodecSupport: probeBrowserCodecSupport,
+        checkCompatibility: checkImportedMediaCompatibility,
+        classifyMedia: classifyMediaType,
+        generateMediaId: () =>
+          `med_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+        createObjectURL: (blob) => URL.createObjectURL(blob),
+        revokeObjectURL: (url) => URL.revokeObjectURL(url),
+        generateThumbnail: generateThumbnailForFile,
+        analyzeAudio: analyzeAudioBlob,
+        uploadToCloud: resumableUploadMediaBlob,
+        requestCloudProxy: requestCloudPreviewProxy,
+        saveLocalMedia: saveLocalMediaBlob,
+        deleteLocalMedia: deleteLocalMediaBlob,
+        commitAsset: (asset, blob) => {
+          set((state) => ({
+            mediaAssets: [asset, ...state.mediaAssets],
+            mediaBlobs: { ...state.mediaBlobs, [asset.id]: blob },
+          }));
+        },
+        enqueueProxy: (asset, blob) => {
           enqueueProxyForAssetInternal(asset, blob, false);
-        }
-      }
-
-      if (errors.length > 0) {
-        get().showToast('error', errors[0]);
-      } else if (importedAssets.length > 0) {
-        get().showToast('success', `Imported ${importedAssets.length} media file${importedAssets.length > 1 ? 's' : ''}`);
-      }
+        },
+        showToast: (type, message) => get().showToast(type, message),
+      });
     },
 
     relinkMediaAsset: async (missingMediaId, file) => {
-      const mediaType = classifyMediaType(file.name, file.type);
-      if (!mediaType) {
-        get().showToast('error', `Unsupported media format for "${file.name}".`);
-        return;
-      }
-      set({ isImporting: true });
-      try {
-        const objectUrl = URL.createObjectURL(file);
-        const localMeta = await generateThumbnailForFile(file, mediaType, objectUrl);
-        let waveform: number[] | undefined;
-        let beatMarkers: number[] | undefined;
-        if (mediaType === 'audio' || mediaType === 'video') {
-          const analysis = await analyzeAudioBlob(file, 140);
-          waveform = analysis.waveform;
-          beatMarkers = analysis.beatMarkers;
-        }
-
-        const assetBase: MediaAsset = {
-          id: missingMediaId,
-          name: file.name,
-          type: mediaType,
-          mimeType: file.type || (mediaType === 'video' ? 'video/mp4' : mediaType === 'audio' ? 'audio/mpeg' : 'image/png'),
-          size: file.size,
-          duration: localMeta.duration,
-          width: localMeta.width,
-          height: localMeta.height,
-          fps: 30,
-          objectUrl,
-          thumbnailUrl: localMeta.thumbnailUrl,
-          waveform,
-          beatMarkers,
-          createdAt: Date.now(),
-        };
-        const asset: MediaAsset = {
-          ...assetBase,
-          sourceFingerprint: computeMediaFingerprint(assetBase),
-        };
-
-        await saveLocalMediaBlob(get().project.id, asset, file);
-
-        set((state) => {
-          const existing = state.mediaAssets.find((a) => a.id === missingMediaId);
-          if (existing?.objectUrl) URL.revokeObjectURL(existing.objectUrl);
-          if (existing?.proxyObjectUrl) URL.revokeObjectURL(existing.proxyObjectUrl);
-          const remaining = state.mediaAssets.filter((a) => a.id !== missingMediaId);
-          return {
-            mediaAssets: [asset, ...remaining],
-            mediaBlobs: { ...state.mediaBlobs, [missingMediaId]: file },
-            isImporting: false,
-          };
-        });
-
-        if (mediaType === 'video') {
-          enqueueProxyForAssetInternal(asset, file, false);
-        }
-        get().showToast('success', `Relinked "${file.name}" — all timeline cuts and effects preserved.`);
-      } catch (err) {
-        set({ isImporting: false });
-        get().showToast('error', err instanceof Error ? err.message : 'Failed to relink media file.');
-      }
+      return runRelinkMediaAssetWorkflow({
+        missingMediaId,
+        file,
+        setImporting: setImportingRefCounted,
+        getProjectId: () => get().project.id,
+        classifyMedia: classifyMediaType,
+        createObjectURL: (blob) => URL.createObjectURL(blob),
+        revokeObjectURL: (url) => URL.revokeObjectURL(url),
+        generateThumbnail: generateThumbnailForFile,
+        analyzeAudio: analyzeAudioBlob,
+        replaceLocalMediaTransactional: replaceLocalMediaBlobTransactional,
+        commitRelink: (targetId, asset, nextFile) => {
+          let previousAsset: MediaAsset | undefined;
+          set((state) => {
+            previousAsset = state.mediaAssets.find((a) => a.id === targetId);
+            const remaining = state.mediaAssets.filter((a) => a.id !== targetId);
+            const nextProxyStatuses = { ...state.proxyStatuses };
+            delete nextProxyStatuses[targetId];
+            return {
+              mediaAssets: [asset, ...remaining],
+              mediaBlobs: { ...state.mediaBlobs, [targetId]: nextFile },
+              proxyStatuses: nextProxyStatuses,
+            };
+          });
+          return previousAsset;
+        },
+        cancelPendingProxy: (mediaId) => proxyMediaManager.cancelMedia(mediaId),
+        enqueueProxy: (asset, blob) => {
+          enqueueProxyForAssetInternal(asset, blob, false);
+        },
+        showToast: (type, message) => get().showToast(type, message),
+      });
     },
 
     importRecordedAudioBlob: async (blob, name) => {
-      const file = new File([blob], name || `Voiceover_${new Date().toLocaleTimeString().replace(/[:\s]/g, '_')}.webm`, {
-        type: blob.type || 'audio/webm',
+      return runImportRecordedAudioWorkflow({
+        blob,
+        name,
+        importFiles: (files) => get().importMediaFiles(files),
+        addMediaToTimeline: (mediaId, startTime) => get().addMediaToTimeline(mediaId, startTime),
+        getPlayheadTime: () => get().playheadTime,
       });
-      await get().importMediaFiles([file]);
-      const newest = get().mediaAssets[0];
-      if (newest) {
-        get().addMediaToTimeline(newest.id, get().playheadTime);
-      }
     },
 
     generateSampleMedia: async (variant = 'cinematic') => {
-      set({ isImporting: true });
-      try {
-        const jsonHeaders = await buildApiAuthHeaders({ 'Content-Type': 'application/json' }, getFirebaseIdToken);
-        const resp = await fetch(resolveApiUrl('/api/media/generate-sample'), {
-          method: 'POST',
-          headers: jsonHeaders,
-          body: JSON.stringify({ variant }),
-        });
-        if (!resp.ok) {
-          const err = (await resp.json().catch(() => ({}))) as { error?: string };
-          throw new Error(err.error || 'Could not generate sample video.');
-        }
-        const meta = (await resp.json()) as {
-          serverMediaId: string;
-          serverUrl: string;
-          name: string;
-          mimeType: string;
-          size: number;
-          duration: number;
-          width: number;
-          height: number;
-          fps: number;
-        };
-
-        const mediaHeaders = await buildApiAuthHeaders(undefined, getFirebaseIdToken);
-        const mediaResp = await fetch(resolveApiUrl(meta.serverUrl), { headers: mediaHeaders });
-        if (!mediaResp.ok) {
-          throw new Error('Could not download generated sample footage from server.');
-        }
-        const blob = await mediaResp.blob();
-        const objectUrl = URL.createObjectURL(blob);
-        const localMeta = await generateThumbnailForFile(blob, 'video', objectUrl);
-        const analysis = await analyzeAudioBlob(blob, 140);
-
-        const assetBase: MediaAsset = {
-          id: meta.serverMediaId,
-          name: meta.name,
-          type: 'video',
-          mimeType: meta.mimeType,
-          size: meta.size,
-          duration: meta.duration || localMeta.duration,
-          width: meta.width || localMeta.width,
-          height: meta.height || localMeta.height,
-          fps: meta.fps || 30,
-          serverMediaId: meta.serverMediaId,
-          serverUrl: meta.serverUrl,
-          objectUrl,
-          thumbnailUrl: localMeta.thumbnailUrl,
-          waveform: analysis.waveform,
-          beatMarkers: analysis.beatMarkers,
-          createdAt: Date.now(),
-        };
-        const asset: MediaAsset = {
-          ...assetBase,
-          sourceFingerprint: computeMediaFingerprint(assetBase),
-        };
-
-        await saveLocalMediaBlob(get().project.id, asset, blob);
-        set((state) => ({
-          mediaAssets: [asset, ...state.mediaAssets],
-          mediaBlobs: { ...state.mediaBlobs, [asset.id]: blob },
-          isImporting: false,
-        }));
-        enqueueProxyForAssetInternal(asset, blob, false);
-        get().showToast('success', `Generated real MP4 sample "${asset.name}"`);
-        return asset;
-      } catch (err) {
-        set({ isImporting: false });
-        get().showToast('error', err instanceof Error ? err.message : 'Failed to generate sample clip.');
-        return null;
-      }
+      return runGenerateSampleMediaWorkflow({
+        variant,
+        setImporting: setImportingRefCounted,
+        getProjectId: () => get().project.id,
+        requestSample: async (selectedVariant) => {
+          const jsonHeaders = await buildApiAuthHeaders(
+            { 'Content-Type': 'application/json' },
+            getFirebaseIdToken
+          );
+          const resp = await fetch(resolveApiUrl('/api/media/generate-sample'), {
+            method: 'POST',
+            headers: jsonHeaders,
+            body: JSON.stringify({ variant: selectedVariant }),
+          });
+          if (!resp.ok) {
+            const err = (await resp.json().catch(() => ({}))) as { error?: string };
+            throw new Error(err.error || 'Could not generate sample video.');
+          }
+          return (await resp.json()) as {
+            serverMediaId: string;
+            serverUrl: string;
+            name: string;
+            mimeType: string;
+            size: number;
+            duration: number;
+            width: number;
+            height: number;
+            fps: number;
+          };
+        },
+        downloadSampleBlob: async (serverUrl) => {
+          const mediaHeaders = await buildApiAuthHeaders(undefined, getFirebaseIdToken);
+          const mediaResp = await fetch(resolveApiUrl(serverUrl), { headers: mediaHeaders });
+          if (!mediaResp.ok) {
+            throw new Error('Could not download generated sample footage from server.');
+          }
+          return mediaResp.blob();
+        },
+        createObjectURL: (blob) => URL.createObjectURL(blob),
+        revokeObjectURL: (url) => URL.revokeObjectURL(url),
+        generateThumbnail: generateThumbnailForFile,
+        analyzeAudio: analyzeAudioBlob,
+        saveLocalMedia: saveLocalMediaBlob,
+        deleteLocalMedia: deleteLocalMediaBlob,
+        commitAsset: (asset, blob) => {
+          set((state) => ({
+            mediaAssets: [asset, ...state.mediaAssets],
+            mediaBlobs: { ...state.mediaBlobs, [asset.id]: blob },
+          }));
+        },
+        enqueueProxy: (asset, blob) => {
+          enqueueProxyForAssetInternal(asset, blob, false);
+        },
+        showToast: (type, message) => get().showToast(type, message),
+      });
     },
 
     renameMediaAsset: async (mediaId, newName) => {
@@ -1944,9 +1819,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     deleteMediaAsset: async (mediaId) => {
       const asset = get().mediaAssets.find((a) => a.id === mediaId);
-      proxyMediaManager.cancelMedia(mediaId);
-      if (asset?.objectUrl) URL.revokeObjectURL(asset.objectUrl);
-      if (asset?.proxyObjectUrl) URL.revokeObjectURL(asset.proxyObjectUrl);
+      const revokedProxyUrl = proxyMediaManager.cancelMedia(mediaId);
+      safeRevokeAssetBlobUrls(asset, undefined, [revokedProxyUrl]);
       await deleteLocalMediaBlob(mediaId);
       set((state) => {
         const nextBlobs = { ...state.mediaBlobs };

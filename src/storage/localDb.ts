@@ -107,13 +107,19 @@ export async function deleteLocalProject(projectId: string): Promise<void> {
   await localDb.recoverySnapshots.delete(projectId);
 }
 
-export async function saveLocalMediaBlob(projectId: string, asset: MediaAsset, blob: Blob): Promise<void> {
+function stripTransientMediaUrls(asset: MediaAsset): MediaAsset {
   // Never persist transient runtime Blob URLs inside stored metadata
-  const cleanAsset: MediaAsset = {
+  return {
     ...asset,
     objectUrl: undefined,
     proxyObjectUrl: undefined,
+    proxyUrl: asset.proxyUrl?.startsWith('blob:') ? undefined : asset.proxyUrl,
+    thumbnailUrl: asset.thumbnailUrl?.startsWith('blob:') ? undefined : asset.thumbnailUrl,
   };
+}
+
+export async function saveLocalMediaBlob(projectId: string, asset: MediaAsset, blob: Blob): Promise<void> {
+  const cleanAsset = stripTransientMediaUrls(asset);
   await localDb.mediaBlobs.put({
     id: asset.id,
     projectId,
@@ -121,6 +127,59 @@ export async function saveLocalMediaBlob(projectId: string, asset: MediaAsset, b
     blob,
     updatedAt: Date.now(),
   });
+}
+
+export class RelinkProjectSwitchedError extends Error {
+  constructor(message = 'Project changed before media relink committed.') {
+    super(message);
+    this.name = 'RelinkProjectSwitchedError';
+  }
+}
+
+/**
+ * Atomically replaces a media blob (and clears any stale cached proxy) inside a
+ * single Dexie readwrite transaction over `mediaBlobs` and `proxyBlobs`.
+ *
+ * The optional read-only `shouldCommit` guard is evaluated inside the open
+ * transaction both BEFORE issuing writes and AFTER writes before commit. If it
+ * returns false, the Dexie transaction is explicitly aborted via `tx.abort()`
+ * so neither `mediaBlobs` nor `proxyBlobs` persists partial changes. Genuine
+ * IndexedDB errors are re-thrown untouched.
+ */
+export async function replaceLocalMediaBlobTransactional(
+  projectId: string,
+  asset: MediaAsset,
+  blob: Blob,
+  shouldCommit?: () => boolean
+): Promise<void> {
+  const cleanAsset = stripTransientMediaUrls(asset);
+  let abortedByGuard = false;
+  try {
+    await localDb.transaction('rw', [localDb.mediaBlobs, localDb.proxyBlobs], async (tx) => {
+      if (shouldCommit && !shouldCommit()) {
+        abortedByGuard = true;
+        tx.abort();
+        return;
+      }
+      await localDb.mediaBlobs.put({
+        id: asset.id,
+        projectId,
+        asset: cleanAsset,
+        blob,
+        updatedAt: Date.now(),
+      });
+      await localDb.proxyBlobs.delete(asset.id);
+      if (shouldCommit && !shouldCommit()) {
+        abortedByGuard = true;
+        tx.abort();
+      }
+    });
+  } catch (err) {
+    if (abortedByGuard) {
+      throw new RelinkProjectSwitchedError();
+    }
+    throw err;
+  }
 }
 
 export async function loadProjectMediaBlobs(projectId: string): Promise<Array<{ asset: MediaAsset; blob: Blob }>> {
