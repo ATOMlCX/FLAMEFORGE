@@ -25,6 +25,11 @@ export interface LocalProxyRecord {
   blob: Blob;
   sizeBytes: number;
   updatedAt: number;
+  /**
+   * Unique identifier for the write operation that persisted this record.
+   * Optional for backward compatibility with pre-existing cached proxy records.
+   */
+  writeToken?: string;
 }
 
 export interface LocalProjectRecord {
@@ -192,9 +197,24 @@ export async function deleteLocalMediaBlob(mediaId: string): Promise<void> {
   await localDb.proxyBlobs.delete(mediaId);
 }
 
+let proxyWriteTokenSeq = 0;
+
+/**
+ * Generates a unique ownership token for a single proxy write operation so
+ * cancellation cleanup can only delete the exact row written by that job.
+ */
+export function createProxyWriteToken(): string {
+  proxyWriteTokenSeq += 1;
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `pw_${crypto.randomUUID()}`;
+  }
+  return `pw_${Date.now()}_${proxyWriteTokenSeq}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export async function saveLocalProxyBlob(record: Omit<LocalProxyRecord, 'updatedAt'>): Promise<void> {
   await localDb.proxyBlobs.put({
     ...record,
+    writeToken: record.writeToken || createProxyWriteToken(),
     updatedAt: Date.now(),
   });
 }
@@ -210,6 +230,44 @@ export async function loadProjectProxyBlobs(projectId: string): Promise<LocalPro
 
 export async function deleteLocalProxyBlob(mediaId: string): Promise<void> {
   await localDb.proxyBlobs.delete(mediaId);
+}
+
+/**
+ * Atomically deletes a cached proxy record only if the currently stored row
+ * still matches `projectId`, `sourceFingerprint`, and `expectedWriteToken`:
+ * - A non-empty `expectedWriteToken` matches only a row with that exact token.
+ * - An explicit `undefined` `expectedWriteToken` matches ONLY a legacy row
+ *   whose `writeToken` is also `undefined` (never a wildcard for tokenized rows).
+ * - An empty string matches nothing.
+ *
+ * For unconditional deletion, callers must use `deleteLocalProxyBlob()`.
+ */
+export async function deleteLocalProxyBlobIfMatches(
+  mediaId: string,
+  projectId: string,
+  sourceFingerprint: string,
+  expectedWriteToken: string | undefined
+): Promise<boolean> {
+  let deleted = false;
+  await localDb.transaction('rw', localDb.proxyBlobs, async () => {
+    const existing = await localDb.proxyBlobs.get(mediaId);
+    if (!existing) return;
+
+    const tokenMatches =
+      expectedWriteToken === undefined
+        ? existing.writeToken === undefined
+        : Boolean(expectedWriteToken) && existing.writeToken === expectedWriteToken;
+
+    if (
+      existing.projectId === projectId &&
+      existing.sourceFingerprint === sourceFingerprint &&
+      tokenMatches
+    ) {
+      await localDb.proxyBlobs.delete(mediaId);
+      deleted = true;
+    }
+  });
+  return deleted;
 }
 
 export async function clearProjectProxyBlobs(projectId: string): Promise<void> {

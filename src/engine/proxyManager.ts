@@ -6,12 +6,63 @@ import type {
   ResolvedPreviewResolution,
 } from '../types/hybrid';
 import {
+  createProxyWriteToken,
   deleteLocalProxyBlob,
+  deleteLocalProxyBlobIfMatches,
   loadLocalProxyBlob,
   saveLocalProxyBlob,
 } from '../storage/localDb';
 import { requestCloudPreviewProxy } from './processingOrchestrator';
 import { sharedResourceManager } from './resourceManager';
+
+function createAbortError(message = 'Proxy cancelled'): DOMException {
+  return new DOMException(message, 'AbortError');
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+/**
+ * Races an async operation against an AbortSignal while preventing unhandled
+ * rejections on the underlying promise if abort wins the race.
+ */
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  promise.catch(() => {});
+  if (signal.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      reject(createAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
+          reject(createAbortError());
+          return;
+        }
+        reject(err);
+      }
+    );
+  });
+}
 
 export interface ProxyRecommendation {
   needed: boolean;
@@ -147,13 +198,17 @@ function pickLocalProxyMimeType(): string | null {
  * without modifying original media or freezing the UI thread.
  * Always yields on animation frames / timers and supports clean abort cancellation.
  */
-async function transcodeLocalEditingProxy(
+export async function transcodeLocalEditingProxy(
   sourceBlob: Blob,
   asset: MediaAsset,
   targetResolution: ResolvedPreviewResolution,
   signal: AbortSignal,
   onProgress: (pct: number) => void
 ): Promise<{ blob: Blob; mimeType: string }> {
+  if (signal.aborted) {
+    throw createAbortError();
+  }
+
   const mimeType = pickLocalProxyMimeType();
   if (!mimeType) {
     throw new Error('Browser MediaRecorder is unavailable for local proxy generation.');
@@ -174,48 +229,141 @@ async function transcodeLocalEditingProxy(
     throw new Error('Clip exceeds 25s local browser proxy limit — adaptive preview scaling will handle playback.');
   }
 
-  const srcUrl = URL.createObjectURL(sourceBlob);
-  const video = document.createElement('video');
-  video.src = srcUrl;
-  video.muted = true;
-  video.playsInline = true;
-  video.preload = 'auto';
-
-  const canvas = document.createElement('canvas');
-  canvas.width = outW;
-  canvas.height = outH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    URL.revokeObjectURL(srcUrl);
-    throw new Error('Could not initialize 2D canvas for local proxy transcode.');
-  }
-
+  let srcUrl: string | null = null;
+  let video: HTMLVideoElement | null = null;
+  let stream: MediaStream | null = null;
+  let recorder: MediaRecorder | null = null;
   let abortHandler: (() => void) | null = null;
-  try {
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        video.onloadeddata = null;
-        video.onerror = null;
-      };
-      if (signal.aborted) {
-        reject(new DOMException('Proxy cancelled', 'AbortError'));
-        return;
+  const cleanupHooks: {
+    settleDrawLoop: (() => void) | null;
+    cleanupRecorderListeners: (() => void) | null;
+  } = {
+    settleDrawLoop: null,
+    cleanupRecorderListeners: null,
+  };
+  const stoppedTracks = new WeakSet<MediaStreamTrack>();
+
+  const stopStreamTracksOnce = () => {
+    if (!stream) return;
+    try {
+      for (const track of stream.getTracks()) {
+        if (!stoppedTracks.has(track)) {
+          stoppedTracks.add(track);
+          try {
+            track.stop();
+          } catch {
+            // Best-effort track cleanup
+          }
+        }
       }
-      video.onloadeddata = () => {
+    } catch {
+      // Best-effort stream cleanup
+    }
+  };
+
+  const stopRecorderSafely = () => {
+    if (!recorder) return;
+    try {
+      if (recorder.state !== 'inactive') {
+        recorder.stop();
+      }
+    } catch {
+      // Ignore already-stopped or invalid recorder state
+    }
+  };
+
+  try {
+    srcUrl = URL.createObjectURL(sourceBlob);
+    const activeVideo = document.createElement('video');
+    video = activeVideo;
+    activeVideo.src = srcUrl;
+    activeVideo.muted = true;
+    activeVideo.playsInline = true;
+    activeVideo.preload = 'auto';
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not initialize 2D canvas for local proxy transcode.');
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+
+      const cleanup = () => {
+        activeVideo.removeEventListener('loadeddata', onLoadedData);
+        activeVideo.removeEventListener('error', onLoadError);
+        signal.removeEventListener('abort', onLoadAbort);
+      };
+
+      const settleResolve = () => {
+        if (settled) return;
+        settled = true;
         cleanup();
         resolve();
       };
-      video.onerror = () => {
+
+      const settleReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        reject(new Error('Could not decode video for local proxy generation.'));
+        reject(err);
       };
-      video.load();
+
+      const onLoadedData = () => {
+        if (signal.aborted) {
+          settleReject(createAbortError());
+          return;
+        }
+        settleResolve();
+      };
+
+      const onLoadError = () => {
+        if (signal.aborted) {
+          settleReject(createAbortError());
+          return;
+        }
+        settleReject(new Error('Could not decode video for local proxy generation.'));
+      };
+
+      const onLoadAbort = () => {
+        settleReject(createAbortError());
+      };
+
+      // Register abort & media listeners before checking readyState or calling load()
+      signal.addEventListener('abort', onLoadAbort, { once: true });
+      activeVideo.addEventListener('loadeddata', onLoadedData, { once: true });
+      activeVideo.addEventListener('error', onLoadError, { once: true });
+
+      if (signal.aborted) {
+        settleReject(createAbortError());
+        return;
+      }
+
+      const haveCurrentData =
+        typeof HTMLMediaElement !== 'undefined' ? HTMLMediaElement.HAVE_CURRENT_DATA : 2;
+      if (activeVideo.readyState >= haveCurrentData) {
+        settleResolve();
+        return;
+      }
+
+      try {
+        activeVideo.load();
+      } catch (loadErr) {
+        settleReject(loadErr);
+      }
     });
 
-    const stream = canvas.captureStream(24);
+    if (signal.aborted) {
+      throw createAbortError();
+    }
+
+    stream = canvas.captureStream(24);
     const chunks: Blob[] = [];
     const bitrate = targetResolution === '360p' ? 650_000 : 1_100_000;
-    const recorder = new MediaRecorder(stream, {
+    recorder = new MediaRecorder(stream, {
       mimeType,
       videoBitsPerSecond: bitrate,
     });
@@ -224,74 +372,192 @@ async function transcodeLocalEditingProxy(
       if (ev.data && ev.data.size > 0) chunks.push(ev.data);
     };
 
+    const activeRecorder = recorder;
     const stopPromise = new Promise<Blob>((resolve, reject) => {
-      recorder.onstop = () => {
-        const out = new Blob(chunks, { type: recorder.mimeType || mimeType });
+      let settled = false;
+
+      const cleanup = () => {
+        activeRecorder.removeEventListener('stop', onStop);
+        activeRecorder.removeEventListener('error', onError);
+      };
+      cleanupHooks.cleanupRecorderListeners = cleanup;
+
+      const onStop = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const out = new Blob(chunks, { type: activeRecorder.mimeType || mimeType });
         if (out.size === 0) {
           reject(new Error('Local proxy transcode produced an empty blob.'));
         } else {
           resolve(out);
         }
       };
-      recorder.onerror = () => reject(new Error('Local proxy recorder encountered an error.'));
+
+      const onError = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('Local proxy recorder encountered an error.'));
+      };
+
+      activeRecorder.addEventListener('stop', onStop);
+      activeRecorder.addEventListener('error', onError);
     });
+    // Prevent unhandled rejections if abort or video.play() exits before stopPromise is awaited
+    stopPromise.catch(() => {});
 
     abortHandler = () => {
+      cleanupHooks.settleDrawLoop?.();
       try {
-        video.pause();
-        if (recorder.state !== 'inactive') recorder.stop();
+        activeVideo.pause();
       } catch {
         // ignore
       }
+      stopRecorderSafely();
     };
     signal.addEventListener('abort', abortHandler, { once: true });
 
-    video.currentTime = 0;
-    // Play at 1.5x if browser supports it smoothly to finish faster while staying non-blocking
-    video.playbackRate = 1.5;
-    recorder.start(250);
-    await video.play();
+    if (signal.aborted) {
+      abortHandler();
+      throw createAbortError();
+    }
 
+    activeVideo.currentTime = 0;
+    // Play at 1.5x if browser supports it smoothly to finish faster while staying non-blocking
+    activeVideo.playbackRate = 1.5;
+    recorder.start(250);
+    await raceWithAbort(activeVideo.play(), signal);
+
+    if (signal.aborted) {
+      throw createAbortError();
+    }
+
+    let drawLoopError: unknown = null;
     await new Promise<void>((resolve) => {
-      let rafId = 0;
-      const drawLoop = () => {
-        if (signal.aborted || video.ended || video.currentTime >= durationSec - 0.04) {
-          cancelAnimationFrame(rafId);
-          resolve();
-          return;
-        }
-        ctx.drawImage(video, 0, 0, outW, outH);
-        const pct = Math.min(96, Math.max(5, Math.round((video.currentTime / durationSec) * 95)));
-        onProgress(pct);
-        rafId = requestAnimationFrame(drawLoop);
+      let settled = false;
+      let rafId: number | null = null;
+
+      const onVideoEnded = () => {
+        finishLoop();
       };
-      video.onended = () => {
-        cancelAnimationFrame(rafId);
+
+      const onVideoError = () => {
+        if (!signal.aborted && !drawLoopError) {
+          drawLoopError = new Error('Video playback failed during local proxy generation.');
+        }
+        finishLoop();
+      };
+
+      const onRecorderShutdown = () => {
+        finishLoop();
+      };
+
+      const finishLoop = () => {
+        if (settled) return;
+        settled = true;
+        cleanupHooks.settleDrawLoop = null;
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        activeVideo.removeEventListener('ended', onVideoEnded);
+        activeVideo.removeEventListener('error', onVideoError);
+        activeRecorder.removeEventListener('error', onRecorderShutdown);
+        activeRecorder.removeEventListener('stop', onRecorderShutdown);
         resolve();
       };
+
+      cleanupHooks.settleDrawLoop = finishLoop;
+      activeVideo.addEventListener('ended', onVideoEnded);
+      activeVideo.addEventListener('error', onVideoError);
+      activeRecorder.addEventListener('error', onRecorderShutdown);
+      activeRecorder.addEventListener('stop', onRecorderShutdown);
+
+      if (signal.aborted || activeVideo.ended || activeVideo.currentTime >= durationSec - 0.04) {
+        finishLoop();
+        return;
+      }
+
+      const drawLoop = () => {
+        rafId = null;
+        if (
+          settled ||
+          signal.aborted ||
+          activeVideo.ended ||
+          activeVideo.currentTime >= durationSec - 0.04
+        ) {
+          finishLoop();
+          return;
+        }
+        try {
+          ctx.drawImage(activeVideo, 0, 0, outW, outH);
+          const pct = Math.min(
+            96,
+            Math.max(5, Math.round((activeVideo.currentTime / durationSec) * 95))
+          );
+          onProgress(pct);
+        } catch (err) {
+          drawLoopError = err;
+          finishLoop();
+          return;
+        }
+        if (
+          settled ||
+          signal.aborted ||
+          activeVideo.ended ||
+          activeVideo.currentTime >= durationSec - 0.04
+        ) {
+          finishLoop();
+          return;
+        }
+        rafId = requestAnimationFrame(drawLoop);
+      };
+
       rafId = requestAnimationFrame(drawLoop);
     });
 
-    video.pause();
-    if (recorder.state !== 'inactive') {
-      recorder.stop();
+    if (signal.aborted) {
+      throw createAbortError();
     }
-    const proxyBlob = await stopPromise;
-    stream.getTracks().forEach((t) => t.stop());
+    if (drawLoopError) {
+      throw drawLoopError;
+    }
+
+    activeVideo.pause();
+    stopRecorderSafely();
+    const proxyBlob = await raceWithAbort(stopPromise, signal);
 
     if (signal.aborted) {
-      throw new DOMException('Proxy cancelled', 'AbortError');
+      throw createAbortError();
     }
     onProgress(100);
     return { blob: proxyBlob, mimeType: proxyBlob.type || mimeType };
   } finally {
+    cleanupHooks.settleDrawLoop?.();
     if (abortHandler) {
       signal.removeEventListener('abort', abortHandler);
+      abortHandler = null;
     }
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
-    URL.revokeObjectURL(srcUrl);
+    stopRecorderSafely();
+    cleanupHooks.cleanupRecorderListeners?.();
+    cleanupHooks.cleanupRecorderListeners = null;
+    if (recorder) {
+      recorder.ondataavailable = null;
+    }
+    stopStreamTracksOnce();
+    if (video) {
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // Best-effort element teardown
+      }
+    }
+    if (srcUrl) {
+      URL.revokeObjectURL(srcUrl);
+    }
   }
 }
 
@@ -305,16 +571,59 @@ export interface ProxyQueueJob {
   onReady: (proxyObjectUrl: string, resolution: ResolvedPreviewResolution, sourceFingerprint: string) => void;
 }
 
+export interface ProxyMediaManagerDeps {
+  loadLocalProxyBlob: typeof loadLocalProxyBlob;
+  saveLocalProxyBlob: typeof saveLocalProxyBlob;
+  deleteLocalProxyBlob: typeof deleteLocalProxyBlob;
+  deleteLocalProxyBlobIfMatches: typeof deleteLocalProxyBlobIfMatches;
+  createWriteToken: () => string;
+  requestCloudPreviewProxy: typeof requestCloudPreviewProxy;
+  fetchFn: typeof fetch;
+  transcodeLocalProxy: typeof transcodeLocalEditingProxy;
+  canRunBackgroundTasks: () => { allowed: boolean; pressureLevel: string };
+  createObjectURL: (blob: Blob) => string;
+  revokeObjectURL: (url: string) => void;
+}
+
+const DEFAULT_PROXY_MANAGER_DEPS: ProxyMediaManagerDeps = {
+  loadLocalProxyBlob,
+  saveLocalProxyBlob,
+  deleteLocalProxyBlob,
+  deleteLocalProxyBlobIfMatches,
+  createWriteToken: createProxyWriteToken,
+  requestCloudPreviewProxy,
+  fetchFn: (...args) => fetch(...args),
+  transcodeLocalProxy: transcodeLocalEditingProxy,
+  canRunBackgroundTasks: () => {
+    const snap = sharedResourceManager.getSnapshot();
+    return {
+      allowed: snap.budget.allowBackgroundTasks,
+      pressureLevel: snap.assessment.level,
+    };
+  },
+  createObjectURL: (blob) => URL.createObjectURL(blob),
+  revokeObjectURL: (url) => URL.revokeObjectURL(url),
+};
+
 /**
  * Manages asynchronous background editing proxy generation, IndexedDB caching,
  * source-fingerprint invalidation, cancellation, and ObjectURL lifecycle cleanup.
  */
 export class ProxyMediaManager {
+  private readonly deps: ProxyMediaManagerDeps;
   private queue: ProxyQueueJob[] = [];
   private activeMediaId: string | null = null;
+  private activeProjectId: string | null = null;
+  private activeFingerprint: string | null = null;
+  private activeTargetResolution: ResolvedPreviewResolution | null = null;
+  private activePreferCloudProxy: boolean | null = null;
   private activeAbort: AbortController | null = null;
   private activeObjectUrls = new Map<string, string>();
   private isDraining = false;
+
+  constructor(deps?: Partial<ProxyMediaManagerDeps>) {
+    this.deps = { ...DEFAULT_PROXY_MANAGER_DEPS, ...deps };
+  }
 
   getActiveProxyUrl(mediaId: string): string | undefined {
     return this.activeObjectUrls.get(mediaId);
@@ -323,7 +632,7 @@ export class ProxyMediaManager {
   registerProxyUrl(mediaId: string, objectUrl: string): void {
     const prev = this.activeObjectUrls.get(mediaId);
     if (prev && prev !== objectUrl) {
-      URL.revokeObjectURL(prev);
+      this.deps.revokeObjectURL(prev);
     }
     this.activeObjectUrls.set(mediaId, objectUrl);
   }
@@ -332,7 +641,7 @@ export class ProxyMediaManager {
     const prev = this.activeObjectUrls.get(mediaId);
     if (prev) {
       this.activeObjectUrls.delete(mediaId);
-      URL.revokeObjectURL(prev);
+      this.deps.revokeObjectURL(prev);
       return prev;
     }
     return undefined;
@@ -342,7 +651,7 @@ export class ProxyMediaManager {
     const excluded = new Set(alreadyRevokedUrls ?? []);
     for (const url of this.activeObjectUrls.values()) {
       if (!excluded.has(url)) {
-        URL.revokeObjectURL(url);
+        this.deps.revokeObjectURL(url);
       }
     }
     this.activeObjectUrls.clear();
@@ -369,14 +678,37 @@ export class ProxyMediaManager {
    * to stage URLs safely and only register them once commit succeeds.
    */
   async loadValidCachedProxyBlob(
-    asset: MediaAsset
+    asset: MediaAsset,
+    options?: { projectId?: string; signal?: AbortSignal }
   ): Promise<{ blob: Blob; status: ProxyAssetStatus } | null> {
+    const signal = options?.signal;
+    const expectedProjectId = options?.projectId;
+
+    if (signal?.aborted) {
+      return null;
+    }
+
     const fingerprint = asset.sourceFingerprint || computeMediaFingerprint(asset);
-    const cached = await loadLocalProxyBlob(asset.id);
-    if (!cached) return null;
+    const cached = await this.deps.loadLocalProxyBlob(asset.id);
+    if (signal?.aborted || !cached) {
+      return null;
+    }
+
+    // Never consume or delete a cached proxy belonging to another project.
+    if (expectedProjectId && cached.projectId !== expectedProjectId) {
+      return null;
+    }
 
     if (!isProxyCacheValid(cached.sourceFingerprint, fingerprint)) {
-      await deleteLocalProxyBlob(asset.id);
+      if (signal?.aborted) {
+        return null;
+      }
+      await this.deps.deleteLocalProxyBlobIfMatches(
+        asset.id,
+        cached.projectId,
+        cached.sourceFingerprint,
+        cached.writeToken
+      );
       return null;
     }
 
@@ -401,15 +733,19 @@ export class ProxyMediaManager {
    * Automatically deletes & invalidates stale proxies when source media has changed.
    */
   async restoreCachedProxy(
-    asset: MediaAsset
+    asset: MediaAsset,
+    options?: { projectId?: string; signal?: AbortSignal }
   ): Promise<{ proxyObjectUrl: string; status: ProxyAssetStatus } | null> {
-    const valid = await this.loadValidCachedProxyBlob(asset);
+    const valid = await this.loadValidCachedProxyBlob(asset, options);
+    if (options?.signal?.aborted) {
+      return null;
+    }
     if (!valid) {
       this.revokeProxyUrl(asset.id);
       return null;
     }
 
-    const proxyObjectUrl = URL.createObjectURL(valid.blob);
+    const proxyObjectUrl = this.deps.createObjectURL(valid.blob);
     this.registerProxyUrl(asset.id, proxyObjectUrl);
     return {
       proxyObjectUrl,
@@ -418,25 +754,69 @@ export class ProxyMediaManager {
   }
 
   enqueue(job: ProxyQueueJob): void {
-    // Deduplicate queued jobs for the same media asset
+    const fingerprint = job.asset.sourceFingerprint || computeMediaFingerprint(job.asset);
+
+    // Deduplicate queued jobs for the same media asset so the newest job wins.
     this.queue = this.queue.filter((q) => q.asset.id !== job.asset.id);
+
     if (this.activeMediaId === job.asset.id) {
-      return;
+      const activeIsCancelling = Boolean(this.activeAbort?.signal.aborted);
+      const isSameWork =
+        !activeIsCancelling &&
+        this.activeProjectId === job.projectId &&
+        this.activeFingerprint === fingerprint &&
+        this.activeTargetResolution === job.targetResolution &&
+        this.activePreferCloudProxy === job.preferCloudProxy;
+
+      if (isSameWork) {
+        // Exact same active job is already running — deduplicate.
+        return;
+      }
+
+      // If an older non-cancelled job for the same mediaId has a stale
+      // sourceFingerprint, projectId, resolution, or source mode, abort it so
+      // the newest replacement wins once the active job unwinds (never running
+      // two active jobs concurrently).
+      if (!activeIsCancelling && this.activeAbort) {
+        this.activeAbort.abort();
+      }
     }
 
-    const fingerprint = job.asset.sourceFingerprint || computeMediaFingerprint(job.asset);
-    job.onStatus({
-      mediaId: job.asset.id,
-      state: 'queued',
-      progress: 0,
-      resolution: job.targetResolution,
-      sourceFingerprint: fingerprint,
-      reason: `Queued background ${job.targetResolution} proxy generation.`,
-      updatedAt: Date.now(),
-    });
-
     this.queue.push(job);
+    try {
+      job.onStatus({
+        mediaId: job.asset.id,
+        state: 'queued',
+        progress: 0,
+        resolution: job.targetResolution,
+        sourceFingerprint: fingerprint,
+        reason: `Queued background ${job.targetResolution} proxy generation.`,
+        updatedAt: Date.now(),
+      });
+    } catch {
+      // Protect against throwing status callbacks so drainQueue() always starts
+    }
+
     void this.drainQueue();
+  }
+
+  private async cleanupCancelledSavedProxy(
+    mediaId: string,
+    projectId: string,
+    sourceFingerprint: string,
+    writeToken: string
+  ): Promise<void> {
+    if (!writeToken) return;
+    try {
+      await this.deps.deleteLocalProxyBlobIfMatches(
+        mediaId,
+        projectId,
+        sourceFingerprint,
+        writeToken
+      );
+    } catch {
+      // Best-effort cleanup must never block queue resumption
+    }
   }
 
   private async drainQueue(): Promise<void> {
@@ -448,19 +828,50 @@ export class ProxyMediaManager {
         const job = this.queue.shift()!;
         const fingerprint = job.asset.sourceFingerprint || computeMediaFingerprint(job.asset);
 
-        // 1. Check IndexedDB cache first (with fingerprint validation)
-        const cached = await this.restoreCachedProxy(job.asset);
-        if (cached) {
-          job.onStatus(cached.status);
-          job.onReady(cached.proxyObjectUrl, cached.status.resolution || job.targetResolution, fingerprint);
-          continue;
-        }
-
         const abort = new AbortController();
         this.activeMediaId = job.asset.id;
+        this.activeProjectId = job.projectId;
+        this.activeFingerprint = fingerprint;
+        this.activeTargetResolution = job.targetResolution;
+        this.activePreferCloudProxy = job.preferCloudProxy;
         this.activeAbort = abort;
 
+        // Tracks ownership of a saveLocalProxyBlob write initiated by THIS job.
+        // Remains null if the job never started saving so cancellation never
+        // touches records written by another tab or another job.
+        let pendingSaveWriteToken: string | null = null;
+
         try {
+          // 1. Check IndexedDB cache first (with projectId, signal, and fingerprint validation)
+          // while activeAbort is already armed so cancelMedia() can interrupt it cleanly.
+          const validCached = await this.loadValidCachedProxyBlob(job.asset, {
+            projectId: job.projectId,
+            signal: abort.signal,
+          });
+          if (abort.signal.aborted) {
+            continue;
+          }
+          if (validCached) {
+            const proxyObjectUrl = this.deps.createObjectURL(validCached.blob);
+            this.registerProxyUrl(job.asset.id, proxyObjectUrl);
+            try {
+              job.onStatus(validCached.status);
+              if (abort.signal.aborted) {
+                this.revokeProxyUrl(job.asset.id);
+                continue;
+              }
+              job.onReady(
+                proxyObjectUrl,
+                validCached.status.resolution || job.targetResolution,
+                fingerprint
+              );
+            } catch (cbErr) {
+              this.revokeProxyUrl(job.asset.id);
+              throw cbErr;
+            }
+            continue;
+          }
+
           // 2. Try free cloud FFmpeg proxy ONLY if explicitly preferred AND server media exists
           if (job.preferCloudProxy && job.asset.serverMediaId) {
             job.onStatus({
@@ -473,64 +884,153 @@ export class ProxyMediaManager {
               reason: 'Requesting capped ₹0 free-cloud 480p proxy...',
               updatedAt: Date.now(),
             });
+            if (abort.signal.aborted) {
+              continue;
+            }
+
+            let cloudHandled = false;
+            let cloudReadyCallbackError: unknown = null;
             try {
-              const cloudProxy = await requestCloudPreviewProxy(job.asset.serverMediaId);
+              const cloudProxy = await this.deps.requestCloudPreviewProxy(
+                job.asset.serverMediaId,
+                abort.signal
+              );
               const transientCloudBlobUrl = cloudProxy.proxyUrl.startsWith('blob:')
                 ? cloudProxy.proxyUrl
                 : null;
               try {
-                if (abort.signal.aborted) continue;
-                const fetched = await fetch(cloudProxy.proxyUrl, { signal: abort.signal });
-                if (fetched.ok) {
-                  const proxyBlob = await fetched.blob();
-                  if (abort.signal.aborted) continue;
-                  await saveLocalProxyBlob({
-                    mediaId: job.asset.id,
-                    projectId: job.projectId,
-                    sourceFingerprint: fingerprint,
-                    resolution: '480p',
-                    source: 'free-cloud-ffmpeg',
-                    mimeType: proxyBlob.type || 'video/mp4',
-                    blob: proxyBlob,
-                    sizeBytes: proxyBlob.size,
+                if (abort.signal.aborted) {
+                  cloudHandled = true;
+                } else {
+                  const fetched = await this.deps.fetchFn(cloudProxy.proxyUrl, {
+                    signal: abort.signal,
                   });
-                  if (abort.signal.aborted) continue;
-                  const proxyUrl = URL.createObjectURL(proxyBlob);
-                  this.registerProxyUrl(job.asset.id, proxyUrl);
-                  job.onStatus({
-                    mediaId: job.asset.id,
-                    state: 'ready',
-                    progress: 100,
-                    resolution: '480p',
-                    source: 'free-cloud-ffmpeg',
-                    sizeBytes: proxyBlob.size,
-                    sourceFingerprint: fingerprint,
-                    reason: '480p editing proxy cached in IndexedDB (original used for export).',
-                    updatedAt: Date.now(),
-                  });
-                  job.onReady(proxyUrl, '480p', fingerprint);
-                  continue;
+                  if (abort.signal.aborted) {
+                    cloudHandled = true;
+                  } else if (fetched.ok) {
+                    const proxyBlob = await fetched.blob();
+                    if (abort.signal.aborted) {
+                      cloudHandled = true;
+                    } else {
+                      const writeToken = this.deps.createWriteToken();
+                      pendingSaveWriteToken = writeToken;
+                      await this.deps.saveLocalProxyBlob({
+                        mediaId: job.asset.id,
+                        projectId: job.projectId,
+                        sourceFingerprint: fingerprint,
+                        resolution: '480p',
+                        source: 'free-cloud-ffmpeg',
+                        mimeType: proxyBlob.type || 'video/mp4',
+                        blob: proxyBlob,
+                        sizeBytes: proxyBlob.size,
+                        writeToken,
+                      });
+                      if (abort.signal.aborted) {
+                        pendingSaveWriteToken = null;
+                        await this.cleanupCancelledSavedProxy(
+                          job.asset.id,
+                          job.projectId,
+                          fingerprint,
+                          writeToken
+                        );
+                        cloudHandled = true;
+                      } else {
+                        const proxyUrl = this.deps.createObjectURL(proxyBlob);
+                        this.registerProxyUrl(job.asset.id, proxyUrl);
+                        // Mark cloud proxy handled immediately once persisted & registered so
+                        // callback failures never trigger a duplicate local transcode.
+                        cloudHandled = true;
+                        try {
+                          job.onStatus({
+                            mediaId: job.asset.id,
+                            state: 'ready',
+                            progress: 100,
+                            resolution: '480p',
+                            source: 'free-cloud-ffmpeg',
+                            sizeBytes: proxyBlob.size,
+                            sourceFingerprint: fingerprint,
+                            reason: '480p editing proxy cached in IndexedDB (original used for export).',
+                            updatedAt: Date.now(),
+                          });
+                          if (abort.signal.aborted) {
+                            this.revokeProxyUrl(job.asset.id);
+                            pendingSaveWriteToken = null;
+                            await this.cleanupCancelledSavedProxy(
+                              job.asset.id,
+                              job.projectId,
+                              fingerprint,
+                              writeToken
+                            );
+                          } else {
+                            pendingSaveWriteToken = null;
+                            job.onReady(proxyUrl, '480p', fingerprint);
+                          }
+                        } catch (cbErr) {
+                          this.revokeProxyUrl(job.asset.id);
+                          if (abort.signal.aborted) {
+                            if (pendingSaveWriteToken) {
+                              const tokenToClean = pendingSaveWriteToken;
+                              pendingSaveWriteToken = null;
+                              await this.cleanupCancelledSavedProxy(
+                                job.asset.id,
+                                job.projectId,
+                                fingerprint,
+                                tokenToClean
+                              );
+                            }
+                          } else {
+                            pendingSaveWriteToken = null;
+                            cloudReadyCallbackError = cbErr;
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
               } finally {
                 if (transientCloudBlobUrl) {
-                  URL.revokeObjectURL(transientCloudBlobUrl);
+                  this.deps.revokeObjectURL(transientCloudBlobUrl);
                 }
               }
-            } catch {
-              // Gracefully fall back to local browser proxy generation below
+            } catch (cloudErr) {
+              if (abort.signal.aborted || isAbortError(cloudErr)) {
+                if (pendingSaveWriteToken) {
+                  const tokenToClean = pendingSaveWriteToken;
+                  pendingSaveWriteToken = null;
+                  await this.cleanupCancelledSavedProxy(
+                    job.asset.id,
+                    job.projectId,
+                    fingerprint,
+                    tokenToClean
+                  );
+                }
+                cloudHandled = true;
+              } else {
+                // Cloud request/save failed without cancellation — clear any stale
+                // cloud writeToken before falling back to local transcoding.
+                pendingSaveWriteToken = null;
+              }
+              // Otherwise gracefully fall back to local browser proxy generation below
+            }
+
+            if (cloudReadyCallbackError) {
+              throw cloudReadyCallbackError;
+            }
+            if (cloudHandled || abort.signal.aborted) {
+              continue;
             }
           }
 
           // 3. Local non-blocking browser proxy transcode (defer cleanly under memory pressure)
-          const resourceSnap = sharedResourceManager.getSnapshot();
-          if (!resourceSnap.budget.allowBackgroundTasks) {
+          const bgBudget = this.deps.canRunBackgroundTasks();
+          if (!bgBudget.allowed) {
             job.onStatus({
               mediaId: job.asset.id,
               state: 'skipped',
               progress: 0,
               resolution: job.targetResolution,
               sourceFingerprint: fingerprint,
-              reason: `Deferred local proxy transcode (${resourceSnap.assessment.level} memory pressure) — adaptive preview scaling active.`,
+              reason: `Deferred local proxy transcode (${bgBudget.pressureLevel} memory pressure) — adaptive preview scaling active.`,
               updatedAt: Date.now(),
             });
             continue;
@@ -546,13 +1046,17 @@ export class ProxyMediaManager {
             reason: `Generating cached ${job.targetResolution} local editing proxy...`,
             updatedAt: Date.now(),
           });
+          if (abort.signal.aborted) {
+            continue;
+          }
 
-          const localProxy = await transcodeLocalEditingProxy(
+          const localProxy = await this.deps.transcodeLocalProxy(
             job.sourceBlob,
             job.asset,
             job.targetResolution,
             abort.signal,
             (pct) => {
+              if (abort.signal.aborted) return;
               job.onStatus({
                 mediaId: job.asset.id,
                 state: 'generating',
@@ -569,7 +1073,9 @@ export class ProxyMediaManager {
           if (abort.signal.aborted) {
             continue;
           }
-          await saveLocalProxyBlob({
+          const writeToken = this.deps.createWriteToken();
+          pendingSaveWriteToken = writeToken;
+          await this.deps.saveLocalProxyBlob({
             mediaId: job.asset.id,
             projectId: job.projectId,
             sourceFingerprint: fingerprint,
@@ -578,42 +1084,88 @@ export class ProxyMediaManager {
             mimeType: localProxy.mimeType,
             blob: localProxy.blob,
             sizeBytes: localProxy.blob.size,
+            writeToken,
           });
           if (abort.signal.aborted) {
+            pendingSaveWriteToken = null;
+            await this.cleanupCancelledSavedProxy(
+              job.asset.id,
+              job.projectId,
+              fingerprint,
+              writeToken
+            );
             continue;
           }
 
-          const proxyObjectUrl = URL.createObjectURL(localProxy.blob);
+          const proxyObjectUrl = this.deps.createObjectURL(localProxy.blob);
           this.registerProxyUrl(job.asset.id, proxyObjectUrl);
-          job.onStatus({
-            mediaId: job.asset.id,
-            state: 'ready',
-            progress: 100,
-            resolution: job.targetResolution,
-            source: 'local-transcode',
-            sizeBytes: localProxy.blob.size,
-            sourceFingerprint: fingerprint,
-            reason: `${job.targetResolution} proxy cached locally (original preserved for export).`,
-            updatedAt: Date.now(),
-          });
-          job.onReady(proxyObjectUrl, job.targetResolution, fingerprint);
+          try {
+            job.onStatus({
+              mediaId: job.asset.id,
+              state: 'ready',
+              progress: 100,
+              resolution: job.targetResolution,
+              source: 'local-transcode',
+              sizeBytes: localProxy.blob.size,
+              sourceFingerprint: fingerprint,
+              reason: `${job.targetResolution} proxy cached locally (original preserved for export).`,
+              updatedAt: Date.now(),
+            });
+            if (abort.signal.aborted) {
+              this.revokeProxyUrl(job.asset.id);
+              pendingSaveWriteToken = null;
+              await this.cleanupCancelledSavedProxy(
+                job.asset.id,
+                job.projectId,
+                fingerprint,
+                writeToken
+              );
+              continue;
+            }
+            pendingSaveWriteToken = null;
+            job.onReady(proxyObjectUrl, job.targetResolution, fingerprint);
+          } catch (cbErr) {
+            this.revokeProxyUrl(job.asset.id);
+            if (!abort.signal.aborted) {
+              pendingSaveWriteToken = null;
+            }
+            throw cbErr;
+          }
         } catch (err) {
-          if (err instanceof DOMException && err.name === 'AbortError') {
+          if (abort.signal.aborted || isAbortError(err)) {
+            if (pendingSaveWriteToken) {
+              const tokenToClean = pendingSaveWriteToken;
+              pendingSaveWriteToken = null;
+              await this.cleanupCancelledSavedProxy(
+                job.asset.id,
+                job.projectId,
+                fingerprint,
+                tokenToClean
+              );
+            }
             continue;
           }
           const msg = err instanceof Error ? err.message : 'Proxy generation skipped.';
           const isSkip = msg.includes('25s local browser proxy limit') || msg.includes('unavailable');
-          job.onStatus({
-            mediaId: job.asset.id,
-            state: isSkip ? 'skipped' : 'error',
-            progress: 0,
-            resolution: job.targetResolution,
-            sourceFingerprint: fingerprint,
-            reason: msg,
-            updatedAt: Date.now(),
-          });
+          try {
+            job.onStatus({
+              mediaId: job.asset.id,
+              state: isSkip ? 'skipped' : 'error',
+              progress: 0,
+              resolution: job.targetResolution,
+              sourceFingerprint: fingerprint,
+              reason: msg,
+              updatedAt: Date.now(),
+            });
+          } catch {
+            // Never allow a throwing status callback to stall remaining queued jobs
+          }
         } finally {
           this.activeMediaId = null;
+          this.activeProjectId = null;
+          this.activeFingerprint = null;
+          this.activeTargetResolution = null;
+          this.activePreferCloudProxy = null;
           this.activeAbort = null;
         }
       }

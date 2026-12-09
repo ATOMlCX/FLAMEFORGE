@@ -207,18 +207,31 @@ export async function resumableUploadMediaBlob(
   return completeData;
 }
 
-export async function requestCloudPreviewProxy(serverMediaId: string): Promise<{
+export async function requestCloudPreviewProxy(
+  serverMediaId: string,
+  signal?: AbortSignal
+): Promise<{
   proxyUrl: string;
   width: number;
   height: number;
   size: number;
   quota?: FreeCloudQuotaSnapshot;
 }> {
+  if (signal?.aborted) {
+    throw new DOMException('Cloud proxy request cancelled', 'AbortError');
+  }
   const headers = await buildApiAuthHeaders(undefined, getFirebaseIdToken);
+  if (signal?.aborted) {
+    throw new DOMException('Cloud proxy request cancelled', 'AbortError');
+  }
   const resp = await fetch(resolveApiUrl(`/api/media/${encodeURIComponent(serverMediaId)}/proxy`), {
     method: 'POST',
     headers,
+    signal,
   });
+  if (signal?.aborted) {
+    throw new DOMException('Cloud proxy request cancelled', 'AbortError');
+  }
   const data = (await resp.json()) as {
     proxyUrl?: string;
     width?: number;
@@ -229,6 +242,9 @@ export async function requestCloudPreviewProxy(serverMediaId: string): Promise<{
     quotaExhausted?: boolean;
     quota?: FreeCloudQuotaSnapshot;
   };
+  if (signal?.aborted) {
+    throw new DOMException('Cloud proxy request cancelled', 'AbortError');
+  }
   if (resp.status === 429 || data.quotaExhausted) {
     throw new CloudQuotaExceededError(
       data.error || 'Free cloud proxy quota reached — continuing with local preview.',
@@ -242,13 +258,26 @@ export async function requestCloudPreviewProxy(serverMediaId: string): Promise<{
   // Fetch proxy blob with auth headers into a local object URL so <video> plays under strict ownership checks
   let resolvedProxyUrl = resolveApiUrl(data.proxyUrl);
   try {
-    const proxyFetch = await fetch(resolvedProxyUrl, { headers });
+    const proxyFetch = await fetch(resolvedProxyUrl, { headers, signal });
+    if (signal?.aborted) {
+      throw new DOMException('Cloud proxy request cancelled', 'AbortError');
+    }
     if (proxyFetch.ok) {
       const proxyBlob = await proxyFetch.blob();
+      if (signal?.aborted) {
+        throw new DOMException('Cloud proxy request cancelled', 'AbortError');
+      }
       resolvedProxyUrl = URL.createObjectURL(proxyBlob);
     }
-  } catch {
-    // Keep server path if local blob conversion fails
+  } catch (err) {
+    if (
+      signal?.aborted ||
+      (err instanceof DOMException && err.name === 'AbortError') ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      throw new DOMException('Cloud proxy request cancelled', 'AbortError');
+    }
+    // Keep server path if local blob conversion fails (non-abort)
   }
   return {
     proxyUrl: resolvedProxyUrl,
