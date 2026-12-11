@@ -16,15 +16,20 @@ import {
   loadLocalProxyBlob,
   localDb,
   saveLocalMediaBlob,
+  saveLocalProject,
   saveLocalProxyBlob,
 } from '../storage/localDb';
 import {
   ProxyMediaManager,
+  proxyMediaManager,
   transcodeLocalEditingProxy,
+  type LoadCachedProxyOptions,
   type ProxyMediaManagerDeps,
 } from './proxyManager';
 import { requestCloudPreviewProxy } from './processingOrchestrator';
-import type { MediaAsset } from '../types/project';
+import { createProjectBackupPayload } from './projectBackup';
+import { useEditorStore } from '../store/editorStore';
+import { createInitialProject, type MediaAsset } from '../types/project';
 import type { ProxyAssetStatus } from '../types/hybrid';
 
 interface Deferred<T> {
@@ -987,7 +992,8 @@ test('F. Replacement write protection: Tab B replacing Tab A row with identical 
       id: 'med_legacy_row',
       name: 'Legacy.mp4',
       sourceFingerprint: 'fp_legacy_ok',
-    })
+    }),
+    { projectId: 'proj_shared' }
   );
   assert.ok(restored, 'Legacy cached proxy without writeToken must still restore cleanly');
   assert.equal(restored.status.state, 'ready');
@@ -2239,7 +2245,9 @@ test('N. Fix 4: Cloud save rejection without cancel clears stale token before lo
   const localEntered = createDeferred<void>();
   const localRelease = createDeferred<void>();
   const followUpDone = createDeferred<void>();
-  const cleanupTokensSeen: Array<string | undefined> = [];
+  const cleanupTokensBeforeLocal: Array<string | undefined> = [];
+  const cleanupTokensAfterLocal: Array<string | undefined> = [];
+  let inLocalFallback = false;
 
   const manager1 = new ProxyMediaManager({
     createObjectURL: urls.createObjectURL,
@@ -2262,6 +2270,7 @@ test('N. Fix 4: Cloud save rejection without cancel clears stale token before lo
     },
     transcodeLocalProxy: async (_blob, asset, _res, signal) => {
       if (asset.id === 'med_cloud_save_fail') {
+        inLocalFallback = true;
         localEntered.resolve();
         await localRelease.promise;
         if (signal.aborted) {
@@ -2271,7 +2280,11 @@ test('N. Fix 4: Cloud save rejection without cancel clears stale token before lo
       return { blob: new Blob(['followup-ok']), mimeType: 'video/webm' };
     },
     deleteLocalProxyBlobIfMatches: async (mediaId, projectId, fp, token) => {
-      cleanupTokensSeen.push(token);
+      if (inLocalFallback) {
+        cleanupTokensAfterLocal.push(token);
+      } else {
+        cleanupTokensBeforeLocal.push(token);
+      }
       return deleteLocalProxyBlobIfMatches(mediaId, projectId, fp, token);
     },
   });
@@ -2291,7 +2304,7 @@ test('N. Fix 4: Cloud save rejection without cancel clears stale token before lo
     onReady: () => {},
   });
 
-  // Wait until cloud save rejected and job fell back to local transcode
+  // Wait until cloud save rejected, recovered its token, and fell back to local transcode
   await localEntered.promise;
 
   // Cancel before local save begins, and enqueue a sentinel job so we deterministically wait for drain
@@ -2313,7 +2326,12 @@ test('N. Fix 4: Cloud save rejection without cancel clears stale token before lo
   await followUpDone.promise;
 
   assert.deepEqual(
-    cleanupTokensSeen,
+    cleanupTokensBeforeLocal,
+    ['pw_stale_cloud_token'],
+    'Cloud persistence failure recovery must attempt token-scoped cleanup exactly once before falling back to local transcode'
+  );
+  assert.deepEqual(
+    cleanupTokensAfterLocal,
     [],
     'Local cancellation before local save must NOT run cleanup with stale cloud writeToken'
   );
@@ -2730,6 +2748,861 @@ test('P. Fix 6: Canvas/getContext throw revokes srcUrl once and synchronous vide
   }
 
   // Clean up test DB
+  await localDb.mediaBlobs.clear();
+  await localDb.proxyBlobs.clear();
+});
+
+// ============================================================================
+// Q. Fix 1 (Manager) — Strict project ownership and unknown projectId safety
+//    during cache restoration
+// ============================================================================
+test('Q. Fix 1 (Manager): Two projects with colliding mediaId cannot consume or delete each other; missing/empty projectId fails safely without side effects', async () => {
+  await seedUnrelatedProxy();
+  const urls = createUrlTracker();
+  let deleteCalls = 0;
+
+  const manager = new ProxyMediaManager({
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    deleteLocalProxyBlobIfMatches: async (mediaId, projectId, fp, token) => {
+      deleteCalls += 1;
+      return deleteLocalProxyBlobIfMatches(mediaId, projectId, fp, token);
+    },
+  });
+
+  // Seed Project B's newer proxy for colliding mediaId `med_collide`
+  await saveLocalProxyBlob({
+    mediaId: 'med_collide',
+    projectId: 'proj_b',
+    sourceFingerprint: 'fp_proj_b_v2',
+    resolution: '480p',
+    source: 'local-transcode',
+    mimeType: 'video/webm',
+    blob: new Blob(['proj-b-proxy-bytes']),
+    sizeBytes: 18,
+    writeToken: 'pw_proj_b_v2',
+  });
+
+  // 1. Project A has SAME mediaId and IDENTICAL fingerprint -> MUST NOT consume Project B's proxy
+  const sameFpOtherProj = await manager.loadValidCachedProxyBlob(
+    makeVideoAsset({
+      id: 'med_collide',
+      name: 'Collide.mp4',
+      sourceFingerprint: 'fp_proj_b_v2',
+    }),
+    { projectId: 'proj_a' }
+  );
+  assert.equal(
+    sameFpOtherProj,
+    null,
+    'Project A must never consume Project B cached proxy even with identical mediaId and fingerprint'
+  );
+
+  // 2. Project A has SAME mediaId and DIFFERENT fingerprint -> MUST NOT delete Project B's newer proxy
+  const diffFpOtherProj = await manager.restoreCachedProxy(
+    makeVideoAsset({
+      id: 'med_collide',
+      name: 'Collide.mp4',
+      sourceFingerprint: 'fp_proj_a_v1',
+    }),
+    { projectId: 'proj_a' }
+  );
+  assert.equal(diffFpOtherProj, null);
+  assert.equal(deleteCalls, 0, 'Restoring Project A must not attempt to delete Project B proxy');
+  const stillProjB = await loadLocalProxyBlob('med_collide');
+  assert.ok(stillProjB);
+  assert.equal(stillProjB.projectId, 'proj_b');
+  assert.equal(stillProjB.writeToken, 'pw_proj_b_v2');
+
+  // 3. Missing / empty / whitespace projectId -> fail safely: no consume, no delete, no URL revocation
+  const existingUrl = urls.createObjectURL();
+  manager.registerProxyUrl('med_collide', existingUrl);
+
+  const missingOpts = undefined as unknown as LoadCachedProxyOptions;
+  const emptyOpts = { projectId: '' };
+  const whitespaceOpts = { projectId: '   ' };
+
+  // Matching fingerprint with unknown projectId -> must NOT consume
+  assert.equal(
+    await manager.loadValidCachedProxyBlob(
+      makeVideoAsset({ id: 'med_collide', name: 'Collide.mp4', sourceFingerprint: 'fp_proj_b_v2' }),
+      missingOpts
+    ),
+    null
+  );
+  assert.equal(
+    await manager.loadValidCachedProxyBlob(
+      makeVideoAsset({ id: 'med_collide', name: 'Collide.mp4', sourceFingerprint: 'fp_proj_b_v2' }),
+      emptyOpts
+    ),
+    null
+  );
+  assert.equal(
+    await manager.restoreCachedProxy(
+      makeVideoAsset({ id: 'med_collide', name: 'Collide.mp4', sourceFingerprint: 'fp_proj_b_v2' }),
+      whitespaceOpts
+    ),
+    null
+  );
+
+  // Differing fingerprint with unknown projectId -> must NOT delete cached row or revoke active URL
+  assert.equal(
+    await manager.loadValidCachedProxyBlob(
+      makeVideoAsset({ id: 'med_collide', name: 'Collide.mp4', sourceFingerprint: 'fp_different_unknown' }),
+      missingOpts
+    ),
+    null
+  );
+  assert.equal(
+    await manager.restoreCachedProxy(
+      makeVideoAsset({ id: 'med_collide', name: 'Collide.mp4', sourceFingerprint: 'fp_different_unknown' }),
+      emptyOpts
+    ),
+    null
+  );
+  assert.equal(deleteCalls, 0, 'Unknown projectId must never delete cached proxy even on fingerprint mismatch');
+  assert.equal(
+    manager.getActiveProxyUrl('med_collide'),
+    existingUrl,
+    'Unknown projectId in restoreCachedProxy must not revoke an existing active proxy URL'
+  );
+  const intactAfterUnknown = await loadLocalProxyBlob('med_collide');
+  assert.ok(intactAfterUnknown);
+  assert.equal(intactAfterUnknown.writeToken, 'pw_proj_b_v2');
+
+  // 4. Valid restoration for owning project (proj_b) still succeeds cleanly
+  const validProjB = await manager.restoreCachedProxy(
+    makeVideoAsset({
+      id: 'med_collide',
+      name: 'Collide.mp4',
+      sourceFingerprint: 'fp_proj_b_v2',
+    }),
+    { projectId: 'proj_b' }
+  );
+  assert.ok(validProjB, 'Owning project proj_b must restore its valid cached proxy cleanly');
+  assert.equal(validProjB.status.state, 'ready');
+  assert.equal(
+    await (
+      await manager.loadValidCachedProxyBlob(
+        makeVideoAsset({ id: 'med_collide', name: 'Collide.mp4', sourceFingerprint: 'fp_proj_b_v2' }),
+        { projectId: 'proj_b' }
+      )
+    )?.blob.text(),
+    'proj-b-proxy-bytes'
+  );
+
+  // 5. Same-project stale invalidation remains project- and write-token-scoped
+  const staleProjB = await manager.loadValidCachedProxyBlob(
+    makeVideoAsset({
+      id: 'med_collide',
+      name: 'Collide.mp4',
+      sourceFingerprint: 'fp_proj_b_v3_relinked',
+    }),
+    { projectId: 'proj_b' }
+  );
+  assert.equal(staleProjB, null);
+  assert.equal(deleteCalls, 1);
+  assert.equal(
+    await loadLocalProxyBlob('med_collide'),
+    null,
+    'Same-project stale proxy must be deleted using its exact projectId and writeToken'
+  );
+
+  manager.revokeAllProxyUrls();
+  urls.assertNoDoubleRevocations();
+  await assertUnrelatedProxyIntact();
+});
+
+// ============================================================================
+// R. Fix 1 (Store End-to-End) — Hydration, project switching, backup restore,
+//    and cloud-project restoration enforce project ownership on colliding IDs
+// ============================================================================
+test('R. Fix 1 (Store): Hydration, project switching, backup import, and cloud project loading isolate colliding mediaIds across projects', async () => {
+  await localDb.projects.clear();
+  await localDb.mediaBlobs.clear();
+  await localDb.proxyBlobs.clear();
+  await localDb.settings.clear();
+  await localDb.recoverySnapshots.clear();
+
+  const urls = createUrlTracker();
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+  URL.createObjectURL = urls.createObjectURL as typeof URL.createObjectURL;
+  URL.revokeObjectURL = urls.revokeObjectURL as typeof URL.revokeObjectURL;
+
+  try {
+    const projectA = {
+      ...createInitialProject('Project Alpha'),
+      id: 'proj_alpha',
+      updatedAt: 2000,
+    };
+    const projectB = {
+      ...createInitialProject('Project Beta'),
+      id: 'proj_beta',
+      updatedAt: 1000,
+    };
+
+    const assetAlpha = makeVideoAsset({
+      id: 'med_shared_clip',
+      name: 'Shared.mp4',
+      sourceFingerprint: 'fp_alpha_v1',
+    });
+    const assetBeta = makeVideoAsset({
+      id: 'med_shared_clip',
+      name: 'Shared.mp4',
+      sourceFingerprint: 'fp_beta_v2',
+    });
+
+    await saveLocalProject(projectB);
+    await saveLocalProject(projectA); // makes proj_alpha lastProjectId
+
+    // Store proj_alpha's media blob under med_shared_clip
+    await saveLocalMediaBlob(projectA.id, assetAlpha, new Blob(['alpha-source-video']));
+
+    // Meanwhile proj_beta owns a newer cached proxy under the SAME mediaId `med_shared_clip`
+    await saveLocalProxyBlob({
+      mediaId: 'med_shared_clip',
+      projectId: projectB.id,
+      sourceFingerprint: assetBeta.sourceFingerprint!,
+      resolution: '480p',
+      source: 'local-transcode',
+      mimeType: 'video/webm',
+      blob: new Blob(['beta-newer-proxy']),
+      sizeBytes: 16,
+      writeToken: 'pw_beta_v2',
+    });
+
+    // 1. Normal hydration of Project Alpha must NOT consume or delete Project Beta's proxy
+    await useEditorStore.getState().hydrateFromStorage();
+    let state = useEditorStore.getState();
+    assert.equal(state.project.id, projectA.id);
+    assert.equal(state.mediaAssets.length, 1);
+    assert.equal(state.mediaAssets[0].id, 'med_shared_clip');
+    assert.equal(
+      state.mediaAssets[0].proxyObjectUrl,
+      undefined,
+      'Hydrating Project Alpha must not attach Project Beta cached proxy'
+    );
+    assert.equal(state.proxyStatuses['med_shared_clip'], undefined);
+    let betaProxyRow = await loadLocalProxyBlob('med_shared_clip');
+    assert.ok(betaProxyRow, 'Hydrating Project Alpha must not delete Project Beta newer proxy');
+    assert.equal(betaProxyRow.projectId, projectB.id);
+    assert.equal(betaProxyRow.writeToken, 'pw_beta_v2');
+
+    // Even when Project Alpha's fingerprint happens to EQUAL Project Beta's proxy fingerprint,
+    // Project Alpha hydration MUST STILL refuse cross-project consumption.
+    await saveLocalMediaBlob(
+      projectA.id,
+      { ...assetAlpha, sourceFingerprint: assetBeta.sourceFingerprint },
+      new Blob(['alpha-same-fp-source'])
+    );
+    await useEditorStore.getState().hydrateFromStorage();
+    state = useEditorStore.getState();
+    assert.equal(
+      state.mediaAssets[0].proxyObjectUrl,
+      undefined,
+      'Hydrating Project Alpha must not attach Project Beta proxy even when fingerprints match'
+    );
+    betaProxyRow = await loadLocalProxyBlob('med_shared_clip');
+    assert.ok(betaProxyRow);
+    assert.equal(betaProxyRow.writeToken, 'pw_beta_v2');
+
+    // 2. Project switching: switch to Project Beta (owning its media + proxy), then back to Project Alpha, then back to Project Beta
+    await saveLocalMediaBlob(projectB.id, assetBeta, new Blob(['beta-source-video']));
+    await useEditorStore.getState().loadProjectById(projectB.id);
+    state = useEditorStore.getState();
+    assert.equal(state.project.id, projectB.id);
+    assert.equal(state.mediaAssets.length, 1);
+    assert.ok(
+      state.mediaAssets[0].proxyObjectUrl,
+      'Switching to Project Beta must restore Project Beta own valid cached proxy'
+    );
+    assert.equal(state.proxyStatuses['med_shared_clip']?.state, 'ready');
+
+    // Switch to a third project (Project Gamma) while Project Beta is active and has proxy registered.
+    // Re-seed med_shared_clip media for proj_gamma to simulate colliding mediaId during switch.
+    const projectGamma = {
+      ...createInitialProject('Project Gamma'),
+      id: 'proj_gamma',
+      updatedAt: 3000,
+    };
+    await saveLocalProject(projectGamma);
+    await saveLocalMediaBlob(
+      projectGamma.id,
+      makeVideoAsset({
+        id: 'med_shared_clip',
+        name: 'Gamma.mp4',
+        sourceFingerprint: 'fp_gamma_v1',
+      }),
+      new Blob(['gamma-source-video'])
+    );
+
+    // Note: active project right now is STILL proj_beta; loadProjectById('proj_gamma') must use proj_gamma, NOT active proj_beta!
+    await useEditorStore.getState().loadProjectById(projectGamma.id);
+    state = useEditorStore.getState();
+    assert.equal(state.project.id, projectGamma.id);
+    assert.equal(
+      state.mediaAssets[0].proxyObjectUrl,
+      undefined,
+      'Switching from Project Beta to Project Gamma must not attach Project Beta proxy'
+    );
+    betaProxyRow = await loadLocalProxyBlob('med_shared_clip');
+    assert.ok(betaProxyRow, 'Switching to Project Gamma must leave Project Beta proxy intact');
+    assert.equal(betaProxyRow.projectId, projectB.id);
+    assert.equal(betaProxyRow.writeToken, 'pw_beta_v2');
+
+    // Switch back to Project Beta and verify its proxy still restores cleanly
+    await saveLocalMediaBlob(projectB.id, assetBeta, new Blob(['beta-source-video']));
+    await useEditorStore.getState().loadProjectById(projectB.id);
+    state = useEditorStore.getState();
+    assert.equal(state.project.id, projectB.id);
+    assert.ok(state.mediaAssets[0].proxyObjectUrl);
+    assert.equal(state.proxyStatuses['med_shared_clip']?.state, 'ready');
+
+    // 3. Backup restoration while Project Beta is active:
+    // Import a backup for Project Alpha referencing `med_shared_clip`.
+    // Must use restoredProject.id (`proj_alpha`), never active `proj_beta`.
+    await saveLocalMediaBlob(projectA.id, assetAlpha, new Blob(['alpha-backup-source']));
+    const backupJson = JSON.stringify(createProjectBackupPayload(projectA, [assetAlpha]));
+    const backupRes = await useEditorStore.getState().importProjectBackupJson(backupJson);
+    assert.equal(backupRes.ok, true);
+    state = useEditorStore.getState();
+    assert.equal(state.project.id, projectA.id);
+    assert.equal(
+      state.mediaAssets[0].proxyObjectUrl,
+      undefined,
+      'Backup restoration for Project Alpha must not attach Project Beta proxy'
+    );
+    betaProxyRow = await loadLocalProxyBlob('med_shared_clip');
+    assert.ok(betaProxyRow, 'Backup restoration for Project Alpha must not delete Project Beta proxy');
+    assert.equal(betaProxyRow.projectId, projectB.id);
+    assert.equal(betaProxyRow.writeToken, 'pw_beta_v2');
+
+    // 4. Cloud-project restoration while Project Beta is active:
+    await saveLocalMediaBlob(projectB.id, assetBeta, new Blob(['beta-source-video']));
+    await useEditorStore.getState().loadProjectById(projectB.id);
+    assert.equal(useEditorStore.getState().project.id, projectB.id);
+
+    // Load cloud project for Project Alpha (colliding mediaId in storage)
+    await saveLocalMediaBlob(projectA.id, assetAlpha, new Blob(['alpha-cloud-source']));
+    await useEditorStore.getState().loadCloudProjectData(projectA);
+    state = useEditorStore.getState();
+    assert.equal(state.project.id, projectA.id);
+    assert.equal(
+      state.mediaAssets[0].proxyObjectUrl,
+      undefined,
+      'Cloud project load for Project Alpha must not attach Project Beta proxy'
+    );
+    betaProxyRow = await loadLocalProxyBlob('med_shared_clip');
+    assert.ok(betaProxyRow, 'Cloud project load must not delete Project Beta proxy');
+    assert.equal(betaProxyRow.projectId, projectB.id);
+    assert.equal(betaProxyRow.writeToken, 'pw_beta_v2');
+
+    // Cloud project with empty/whitespace ID gets a fresh non-empty ID and never touches Project Beta's proxy
+    await useEditorStore.getState().loadCloudProjectData({
+      ...projectB,
+      id: '   ',
+      name: 'Cloud Empty ID',
+    });
+    state = useEditorStore.getState();
+    assert.ok(state.project.id.trim().length > 0);
+    assert.notEqual(state.project.id, projectB.id);
+    assert.equal(state.mediaAssets.length, 0);
+    betaProxyRow = await loadLocalProxyBlob('med_shared_clip');
+    assert.ok(betaProxyRow);
+    assert.equal(betaProxyRow.writeToken, 'pw_beta_v2');
+
+    // Tear down store URLs cleanly
+    proxyMediaManager.cancelAll();
+    proxyMediaManager.revokeAllProxyUrls();
+  } finally {
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    await localDb.projects.clear();
+    await localDb.mediaBlobs.clear();
+    await localDb.proxyBlobs.clear();
+    await localDb.settings.clear();
+    await localDb.recoverySnapshots.clear();
+  }
+});
+
+// ============================================================================
+// S. Fix 2 — Cloud persistence rejection recovery & token-scoped cleanup safety
+// ============================================================================
+test('S. Fix 2: Cloud persistence failure cleans up only exact committed cloud write, preserves other tabs and AbortError, survives cleanup errors, and preserves normal cloud/local flows', async () => {
+  await seedUnrelatedProxy();
+  const urls = createUrlTracker();
+
+  // --- S1: Cloud save rejects BEFORE writing -> unrelated/existing record survives, local fallback works ---
+  await saveLocalProxyBlob({
+    mediaId: 'med_s1',
+    projectId: 'proj_a',
+    sourceFingerprint: 'fp_s1_other_tab',
+    resolution: '480p',
+    source: 'free-cloud-ffmpeg',
+    mimeType: 'video/mp4',
+    blob: new Blob(['preexisting-row']),
+    sizeBytes: 15,
+    writeToken: 'pw_preexisting_other_tab',
+  });
+
+  const s1CleanupTokens: Array<string | undefined> = [];
+  const s1SkippedDone = createDeferred<void>();
+  let s1TokenCounter = 0;
+
+  const managerS1 = new ProxyMediaManager({
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    // Disable local fallback first to inspect DB right after cloud save pre-write rejection
+    canRunBackgroundTasks: () => ({ allowed: false, pressureLevel: 'high' }),
+    createWriteToken: () => `pw_s1_cloud_${++s1TokenCounter}`,
+    requestCloudPreviewProxy: async () => ({
+      proxyUrl: 'https://cloud.test/s1.mp4',
+      width: 854,
+      height: 480,
+      size: 12,
+    }),
+    fetchFn: (async () =>
+      new Response(new Blob(['cloud-s1']), { status: 200 })) as ProxyMediaManagerDeps['fetchFn'],
+    // Note: loadLocalProxyBlob returns null so cache check misses and cloud save path executes
+    loadLocalProxyBlob: async () => null,
+    saveLocalProxyBlob: async () => {
+      throw new Error('IDB failed BEFORE writing row');
+    },
+    deleteLocalProxyBlobIfMatches: async (mediaId, projectId, fp, token) => {
+      s1CleanupTokens.push(token);
+      return deleteLocalProxyBlobIfMatches(mediaId, projectId, fp, token);
+    },
+  });
+
+  managerS1.enqueue({
+    projectId: 'proj_a',
+    asset: makeVideoAsset({
+      id: 'med_s1',
+      name: 'S1.mp4',
+      serverMediaId: 'srv_s1',
+      sourceFingerprint: 'fp_s1_other_tab',
+    }),
+    sourceBlob: new Blob(['src-s1']),
+    targetResolution: '480p',
+    preferCloudProxy: true,
+    onStatus: (s) => {
+      if (s.state === 'skipped') s1SkippedDone.resolve();
+    },
+    onReady: () => {},
+  });
+
+  await s1SkippedDone.promise;
+  assert.deepEqual(s1CleanupTokens, ['pw_s1_cloud_1']);
+  const s1RowAfter = await loadLocalProxyBlob('med_s1');
+  assert.ok(s1RowAfter, 'Pre-write cloud save rejection must NOT delete another tab existing row');
+  assert.equal(s1RowAfter.writeToken, 'pw_preexisting_other_tab');
+
+  // --- S2: Cloud save COMMITS and THEN rejects -> exact committed cloud row is removed;
+  //         local fallback still works when allowed ---
+  const s2Statuses: ProxyAssetStatus[] = [];
+  const s2Done = createDeferred<void>();
+  let s2SaveSettledBeforeCleanup = false;
+  let s2SaveSettled = false;
+
+  const managerS2SkipLocal = new ProxyMediaManager({
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    canRunBackgroundTasks: () => ({ allowed: false, pressureLevel: 'high' }),
+    createWriteToken: () => 'pw_s2_cloud_commit_reject',
+    requestCloudPreviewProxy: async () => ({
+      proxyUrl: 'https://cloud.test/s2.mp4',
+      width: 854,
+      height: 480,
+      size: 16,
+    }),
+    fetchFn: (async () =>
+      new Response(new Blob(['cloud-s2-committed']), { status: 200 })) as ProxyMediaManagerDeps['fetchFn'],
+    saveLocalProxyBlob: async (record) => {
+      // Commit record to IndexedDB FIRST, then reject
+      await saveLocalProxyBlob(record);
+      await new Promise((r) => setTimeout(r, 10));
+      s2SaveSettled = true;
+      throw new Error('Post-commit cloud persistence rejection');
+    },
+    deleteLocalProxyBlobIfMatches: async (mediaId, projectId, fp, token) => {
+      s2SaveSettledBeforeCleanup = s2SaveSettled;
+      return deleteLocalProxyBlobIfMatches(mediaId, projectId, fp, token);
+    },
+  });
+
+  managerS2SkipLocal.enqueue({
+    projectId: 'proj_a',
+    asset: makeVideoAsset({
+      id: 'med_s2_orphan_check',
+      name: 'S2.mp4',
+      serverMediaId: 'srv_s2',
+      sourceFingerprint: 'fp_s2',
+    }),
+    sourceBlob: new Blob(['src-s2']),
+    targetResolution: '480p',
+    preferCloudProxy: true,
+    onStatus: (s) => {
+      s2Statuses.push(s);
+      if (s.state === 'skipped') s2Done.resolve();
+    },
+    onReady: () => {},
+  });
+
+  await s2Done.promise;
+  assert.equal(s2SaveSettledBeforeCleanup, true, 'Cleanup must wait for rejected cloud save promise to settle');
+  assert.equal(
+    await loadLocalProxyBlob('med_s2_orphan_check'),
+    null,
+    'Exact committed cloud proxy row must be deleted when cloud save rejects after committing'
+  );
+
+  // Verify local fallback succeeds after genuine cloud commit-then-reject failure
+  const s2FallbackReady = createDeferred<string>();
+  let s2FallbackTokens = 0;
+  const managerS2Fallback = new ProxyMediaManager({
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    canRunBackgroundTasks: () => ({ allowed: true, pressureLevel: 'nominal' }),
+    createWriteToken: () => `pw_s2_fb_${++s2FallbackTokens}`,
+    requestCloudPreviewProxy: async () => ({
+      proxyUrl: 'https://cloud.test/s2fb.mp4',
+      width: 854,
+      height: 480,
+      size: 16,
+    }),
+    fetchFn: (async () =>
+      new Response(new Blob(['cloud-s2-bad']), { status: 200 })) as ProxyMediaManagerDeps['fetchFn'],
+    saveLocalProxyBlob: async (record) => {
+      await saveLocalProxyBlob(record);
+      if (record.source === 'free-cloud-ffmpeg') {
+        throw new Error('Cloud post-commit failure');
+      }
+    },
+    transcodeLocalProxy: async () => ({
+      blob: new Blob(['local-fallback-recovered']),
+      mimeType: 'video/webm',
+    }),
+  });
+
+  managerS2Fallback.enqueue({
+    projectId: 'proj_a',
+    asset: makeVideoAsset({
+      id: 'med_s2_fallback',
+      name: 'S2Fallback.mp4',
+      serverMediaId: 'srv_s2fb',
+      sourceFingerprint: 'fp_s2fb',
+    }),
+    sourceBlob: new Blob(['src-s2fb']),
+    targetResolution: '480p',
+    preferCloudProxy: true,
+    onStatus: () => {},
+    onReady: (url) => s2FallbackReady.resolve(url),
+  });
+
+  const fbUrl = await s2FallbackReady.promise;
+  assert.ok(fbUrl);
+  const fbRow = await loadLocalProxyBlob('med_s2_fallback');
+  assert.ok(fbRow);
+  assert.equal(fbRow.source, 'local-transcode');
+  assert.equal(fbRow.writeToken, 'pw_s2_fb_2');
+  assert.equal(await fbRow.blob.text(), 'local-fallback-recovered');
+
+  // --- S3: Another tab replaces the record BEFORE cleanup -> newer tokenized record survives ---
+  const s3Done = createDeferred<void>();
+  const s3CleanupTokens: Array<string | undefined> = [];
+
+  const managerS3 = new ProxyMediaManager({
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    canRunBackgroundTasks: () => ({ allowed: false, pressureLevel: 'high' }),
+    createWriteToken: () => 'pw_s3_tab_a_cloud',
+    requestCloudPreviewProxy: async () => ({
+      proxyUrl: 'https://cloud.test/s3.mp4',
+      width: 854,
+      height: 480,
+      size: 16,
+    }),
+    fetchFn: (async () =>
+      new Response(new Blob(['tab-a-cloud-bytes']), { status: 200 })) as ProxyMediaManagerDeps['fetchFn'],
+    saveLocalProxyBlob: async (record) => {
+      // Tab A writes its cloud row...
+      await saveLocalProxyBlob(record);
+      // ...before Tab A rejects, Tab B overwrites the exact same mediaId/projectId/fingerprint with a newer token
+      await saveLocalProxyBlob({
+        ...record,
+        blob: new Blob(['tab-b-newer-bytes']),
+        sizeBytes: 17,
+        writeToken: 'pw_s3_tab_b_newer',
+      });
+      throw new Error('Tab A cloud persistence rejected after Tab B replaced row');
+    },
+    deleteLocalProxyBlobIfMatches: async (mediaId, projectId, fp, token) => {
+      s3CleanupTokens.push(token);
+      return deleteLocalProxyBlobIfMatches(mediaId, projectId, fp, token);
+    },
+  });
+
+  managerS3.enqueue({
+    projectId: 'proj_a',
+    asset: makeVideoAsset({
+      id: 'med_s3_cross_tab',
+      name: 'S3.mp4',
+      serverMediaId: 'srv_s3',
+      sourceFingerprint: 'fp_s3_identical',
+    }),
+    sourceBlob: new Blob(['src-s3']),
+    targetResolution: '480p',
+    preferCloudProxy: true,
+    onStatus: (s) => {
+      if (s.state === 'skipped') s3Done.resolve();
+    },
+    onReady: () => {},
+  });
+
+  await s3Done.promise;
+  assert.deepEqual(s3CleanupTokens, ['pw_s3_tab_a_cloud']);
+  const s3Row = await loadLocalProxyBlob('med_s3_cross_tab');
+  assert.ok(s3Row, 'Tab B newer tokenized record must survive Tab A cloud recovery cleanup');
+  assert.equal(s3Row.writeToken, 'pw_s3_tab_b_newer');
+  assert.equal(await s3Row.blob.text(), 'tab-b-newer-bytes');
+
+  // --- S4: Cloud save commits and rejects WHILE cancellation is active ---
+  const s4SaveStarted = createDeferred<void>();
+  const s4ReleaseReject = createDeferred<void>();
+  const s4SentinelDone = createDeferred<void>();
+  let s4CleanupCount = 0;
+  let s4LocalFallbackCalled = false;
+  let s4ReadyOrErrorFired = false;
+
+  const managerS4 = new ProxyMediaManager({
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    canRunBackgroundTasks: () => ({ allowed: true, pressureLevel: 'nominal' }),
+    createWriteToken: () => 'pw_s4_cancelled_cloud',
+    requestCloudPreviewProxy: async () => ({
+      proxyUrl: 'https://cloud.test/s4.mp4',
+      width: 854,
+      height: 480,
+      size: 16,
+    }),
+    fetchFn: (async () =>
+      new Response(new Blob(['s4-cloud-committed']), { status: 200 })) as ProxyMediaManagerDeps['fetchFn'],
+    saveLocalProxyBlob: async (record) => {
+      await saveLocalProxyBlob(record);
+      if (record.mediaId === 'med_s4_cancel_reject') {
+        s4SaveStarted.resolve();
+        await s4ReleaseReject.promise;
+        throw new Error('Cloud save rejected while cancelled');
+      }
+    },
+    transcodeLocalProxy: async (_blob, asset) => {
+      if (asset.id === 'med_s4_cancel_reject') {
+        s4LocalFallbackCalled = true;
+      }
+      return { blob: new Blob(['s4-sentinel']), mimeType: 'video/webm' };
+    },
+    deleteLocalProxyBlobIfMatches: async (mediaId, projectId, fp, token) => {
+      if (mediaId === 'med_s4_cancel_reject') s4CleanupCount += 1;
+      return deleteLocalProxyBlobIfMatches(mediaId, projectId, fp, token);
+    },
+  });
+
+  managerS4.enqueue({
+    projectId: 'proj_a',
+    asset: makeVideoAsset({
+      id: 'med_s4_cancel_reject',
+      name: 'S4.mp4',
+      serverMediaId: 'srv_s4',
+      sourceFingerprint: 'fp_s4',
+    }),
+    sourceBlob: new Blob(['src-s4']),
+    targetResolution: '480p',
+    preferCloudProxy: true,
+    onStatus: (s) => {
+      if (s.state === 'error' || s.state === 'ready') s4ReadyOrErrorFired = true;
+    },
+    onReady: () => {
+      s4ReadyOrErrorFired = true;
+    },
+  });
+
+  await s4SaveStarted.promise;
+  managerS4.cancelMedia('med_s4_cancel_reject');
+  managerS4.enqueue({
+    projectId: 'proj_a',
+    asset: makeVideoAsset({
+      id: 'med_s4_sentinel',
+      name: 'S4Sentinel.mp4',
+      sourceFingerprint: 'fp_s4_sentinel',
+    }),
+    sourceBlob: new Blob(['sentinel']),
+    targetResolution: '480p',
+    preferCloudProxy: false,
+    onStatus: () => {},
+    onReady: () => s4SentinelDone.resolve(),
+  });
+  s4ReleaseReject.resolve();
+
+  await s4SentinelDone.promise;
+  assert.equal(s4CleanupCount, 1, 'Cloud save rejection while cancelled must run token-scoped cleanup exactly once');
+  assert.equal(s4LocalFallbackCalled, false, 'Cancelled cloud save rejection must not fall back to local transcode');
+  assert.equal(s4ReadyOrErrorFired, false, 'Cancelled cloud save rejection must not emit ready or error');
+  assert.equal(await loadLocalProxyBlob('med_s4_cancel_reject'), null);
+
+  // --- S5: Cleanup itself throws during cloud persistence recovery -> queue stays healthy
+  //         and original persistence error (non-abort AND AbortError) is NOT hidden ---
+  const s5LocalFallbackReady = createDeferred<string>();
+  const s5AbortSentinelDone = createDeferred<void>();
+  let s5AbortLocalFallbackCalled = false;
+  let s5AbortErrorEmitted = false;
+
+  const managerS5 = new ProxyMediaManager({
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    canRunBackgroundTasks: () => ({ allowed: true, pressureLevel: 'nominal' }),
+    requestCloudPreviewProxy: async (serverId) => ({
+      proxyUrl: `https://cloud.test/${serverId}.mp4`,
+      width: 854,
+      height: 480,
+      size: 16,
+    }),
+    fetchFn: (async () =>
+      new Response(new Blob(['s5-cloud']), { status: 200 })) as ProxyMediaManagerDeps['fetchFn'],
+    saveLocalProxyBlob: async (record) => {
+      if (record.mediaId === 'med_s5_non_abort' && record.source === 'free-cloud-ffmpeg') {
+        throw new Error('Original non-abort cloud save error');
+      }
+      if (record.mediaId === 'med_s5_abort_err' && record.source === 'free-cloud-ffmpeg') {
+        throw new DOMException('Original AbortError from cloud save', 'AbortError');
+      }
+      await saveLocalProxyBlob(record);
+    },
+    deleteLocalProxyBlobIfMatches: async () => {
+      throw new Error('Simulated IndexedDB cleanup transaction error');
+    },
+    transcodeLocalProxy: async (_blob, asset) => {
+      if (asset.id === 'med_s5_abort_err') {
+        s5AbortLocalFallbackCalled = true;
+      }
+      return { blob: new Blob([`local-${asset.id}`]), mimeType: 'video/webm' };
+    },
+  });
+
+  // S5a: Non-abort cloud save error + throwing cleanup -> still falls back to local transcode cleanly
+  managerS5.enqueue({
+    projectId: 'proj_a',
+    asset: makeVideoAsset({
+      id: 'med_s5_non_abort',
+      name: 'S5NonAbort.mp4',
+      serverMediaId: 'srv_s5a',
+      sourceFingerprint: 'fp_s5a',
+    }),
+    sourceBlob: new Blob(['src-s5a']),
+    targetResolution: '480p',
+    preferCloudProxy: true,
+    onStatus: () => {},
+    onReady: (url) => s5LocalFallbackReady.resolve(url),
+  });
+  assert.ok(await s5LocalFallbackReady.promise, 'Non-abort cloud error with throwing cleanup must still fall back to local transcode');
+
+  // S5b: AbortError from cloud save + throwing cleanup -> AbortError is NOT masked, no local fallback, sentinel drains
+  managerS5.enqueue({
+    projectId: 'proj_a',
+    asset: makeVideoAsset({
+      id: 'med_s5_abort_err',
+      name: 'S5Abort.mp4',
+      serverMediaId: 'srv_s5b',
+      sourceFingerprint: 'fp_s5b',
+    }),
+    sourceBlob: new Blob(['src-s5b']),
+    targetResolution: '480p',
+    preferCloudProxy: true,
+    onStatus: (s) => {
+      if (s.state === 'error' || s.state === 'ready') s5AbortErrorEmitted = true;
+    },
+    onReady: () => {
+      s5AbortErrorEmitted = true;
+    },
+  });
+  managerS5.enqueue({
+    projectId: 'proj_a',
+    asset: makeVideoAsset({
+      id: 'med_s5_sentinel',
+      name: 'S5Sentinel.mp4',
+      sourceFingerprint: 'fp_s5_sentinel',
+    }),
+    sourceBlob: new Blob(['sentinel']),
+    targetResolution: '480p',
+    preferCloudProxy: false,
+    onStatus: () => {},
+    onReady: () => s5AbortSentinelDone.resolve(),
+  });
+
+  await s5AbortSentinelDone.promise;
+  assert.equal(
+    s5AbortLocalFallbackCalled,
+    false,
+    'Cleanup error must NOT hide original AbortError or trigger local fallback'
+  );
+  assert.equal(s5AbortErrorEmitted, false);
+
+  // --- S6: Normal cloud save still succeeds cleanly with zero cleanup deletions ---
+  const s6Ready = createDeferred<string>();
+  let s6DeleteCalls = 0;
+
+  const managerS6 = new ProxyMediaManager({
+    createObjectURL: urls.createObjectURL,
+    revokeObjectURL: urls.revokeObjectURL,
+    createWriteToken: () => 'pw_s6_cloud_ok',
+    requestCloudPreviewProxy: async () => ({
+      proxyUrl: 'https://cloud.test/s6-ok.mp4',
+      width: 854,
+      height: 480,
+      size: 16,
+    }),
+    fetchFn: (async () =>
+      new Response(new Blob(['s6-normal-cloud-ok']), { status: 200 })) as ProxyMediaManagerDeps['fetchFn'],
+    deleteLocalProxyBlobIfMatches: async (mediaId, projectId, fp, token) => {
+      s6DeleteCalls += 1;
+      return deleteLocalProxyBlobIfMatches(mediaId, projectId, fp, token);
+    },
+  });
+
+  managerS6.enqueue({
+    projectId: 'proj_a',
+    asset: makeVideoAsset({
+      id: 'med_s6_normal',
+      name: 'S6Ok.mp4',
+      serverMediaId: 'srv_s6',
+      sourceFingerprint: 'fp_s6',
+    }),
+    sourceBlob: new Blob(['src-s6']),
+    targetResolution: '480p',
+    preferCloudProxy: true,
+    onStatus: () => {},
+    onReady: (url) => s6Ready.resolve(url),
+  });
+
+  assert.ok(await s6Ready.promise);
+  assert.equal(s6DeleteCalls, 0);
+  const s6Row = await loadLocalProxyBlob('med_s6_normal');
+  assert.ok(s6Row);
+  assert.equal(s6Row.source, 'free-cloud-ffmpeg');
+  assert.equal(s6Row.writeToken, 'pw_s6_cloud_ok');
+  assert.equal(await s6Row.blob.text(), 's6-normal-cloud-ok');
+
+  managerS1.revokeAllProxyUrls();
+  managerS2SkipLocal.revokeAllProxyUrls();
+  managerS2Fallback.revokeAllProxyUrls();
+  managerS3.revokeAllProxyUrls();
+  managerS4.revokeAllProxyUrls();
+  managerS5.revokeAllProxyUrls();
+  managerS6.revokeAllProxyUrls();
+  urls.assertNoDoubleRevocations();
+  await assertUnrelatedProxyIntact();
+
+  // Final cleanup of test DB
   await localDb.mediaBlobs.clear();
   await localDb.proxyBlobs.clear();
 });

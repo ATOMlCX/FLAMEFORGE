@@ -685,7 +685,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
   const stageProjectMediaFromStorage = async (projectId: string) => {
     const tracker = new BlobUrlOwnershipTracker();
     try {
-      const storedMedia = await loadProjectMediaBlobs(projectId);
+      const normalizedProjectId = typeof projectId === 'string' ? projectId.trim() : '';
+      if (!normalizedProjectId) {
+        return { assets: [], blobs: {}, restoredProxyStatuses: {}, tracker };
+      }
+      const storedMedia = await loadProjectMediaBlobs(normalizedProjectId);
       const assets: MediaAsset[] = [];
       const blobs: Record<string, Blob> = {};
       const restoredProxyStatuses: Record<string, ProxyAssetStatus> = {};
@@ -696,11 +700,20 @@ export const useEditorStore = create<EditorState>((set, get) => {
         const fp = item.asset.sourceFingerprint || computeMediaFingerprint(item.asset);
         let proxyObjectUrl: string | undefined;
         let proxyResolution = item.asset.proxyResolution;
-        if (item.asset.type === 'video') {
-          const cachedProxy = await proxyMediaManager.loadValidCachedProxyBlob({
-            ...item.asset,
-            sourceFingerprint: fp,
-          });
+        const itemProjectId =
+          typeof item.projectId === 'string' ? item.projectId.trim() : '';
+        if (
+          item.asset.type === 'video' &&
+          itemProjectId &&
+          itemProjectId === normalizedProjectId
+        ) {
+          const cachedProxy = await proxyMediaManager.loadValidCachedProxyBlob(
+            {
+              ...item.asset,
+              sourceFingerprint: fp,
+            },
+            { projectId: itemProjectId }
+          );
           if (cachedProxy) {
             proxyObjectUrl = URL.createObjectURL(cachedProxy.blob);
             tracker.track(proxyObjectUrl);
@@ -1516,9 +1529,15 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     loadCloudProjectData: async (projectData) => {
       const normalizedPreview = normalizePreviewQuality(projectData.previewQuality);
+      const fallbackProject = createInitialProject(projectData.name);
+      const resolvedProjectId =
+        typeof projectData.id === 'string' && projectData.id.trim()
+          ? projectData.id.trim()
+          : fallbackProject.id;
       const merged: ProjectData = {
-        ...createInitialProject(projectData.name),
+        ...fallbackProject,
         ...projectData,
+        id: resolvedProjectId,
         previewQuality: normalizedPreview,
         updatedAt: Date.now(),
       };

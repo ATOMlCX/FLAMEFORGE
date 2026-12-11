@@ -187,9 +187,15 @@ export async function replaceLocalMediaBlobTransactional(
   }
 }
 
-export async function loadProjectMediaBlobs(projectId: string): Promise<Array<{ asset: MediaAsset; blob: Blob }>> {
-  const rows = await localDb.mediaBlobs.where('projectId').equals(projectId).toArray();
-  return rows.map((r) => ({ asset: r.asset, blob: r.blob }));
+export async function loadProjectMediaBlobs(
+  projectId: string
+): Promise<Array<{ projectId: string; asset: MediaAsset; blob: Blob }>> {
+  const normalizedProjectId = typeof projectId === 'string' ? projectId.trim() : '';
+  if (!normalizedProjectId) {
+    return [];
+  }
+  const rows = await localDb.mediaBlobs.where('projectId').equals(normalizedProjectId).toArray();
+  return rows.map((r) => ({ projectId: r.projectId, asset: r.asset, blob: r.blob }));
 }
 
 export async function deleteLocalMediaBlob(mediaId: string): Promise<void> {
@@ -248,6 +254,11 @@ export async function deleteLocalProxyBlobIfMatches(
   sourceFingerprint: string,
   expectedWriteToken: string | undefined
 ): Promise<boolean> {
+  const normalizedProjectId = typeof projectId === 'string' ? projectId.trim() : '';
+  if (!normalizedProjectId) {
+    return false;
+  }
+
   let deleted = false;
   await localDb.transaction('rw', localDb.proxyBlobs, async () => {
     const existing = await localDb.proxyBlobs.get(mediaId);
@@ -259,7 +270,7 @@ export async function deleteLocalProxyBlobIfMatches(
         : Boolean(expectedWriteToken) && existing.writeToken === expectedWriteToken;
 
     if (
-      existing.projectId === projectId &&
+      existing.projectId === normalizedProjectId &&
       existing.sourceFingerprint === sourceFingerprint &&
       tokenMatches
     ) {

@@ -571,6 +571,11 @@ export interface ProxyQueueJob {
   onReady: (proxyObjectUrl: string, resolution: ResolvedPreviewResolution, sourceFingerprint: string) => void;
 }
 
+export interface LoadCachedProxyOptions {
+  projectId: string;
+  signal?: AbortSignal;
+}
+
 export interface ProxyMediaManagerDeps {
   loadLocalProxyBlob: typeof loadLocalProxyBlob;
   saveLocalProxyBlob: typeof saveLocalProxyBlob;
@@ -676,15 +681,21 @@ export class ProxyMediaManager {
    * Loads a valid cached proxy blob from IndexedDB without allocating a Blob URL
    * or mutating `activeObjectUrls`, allowing callers (such as project switching)
    * to stage URLs safely and only register them once commit succeeds.
+   *
+   * Strict project ownership is enforced: if `options.projectId` is missing/empty
+   * or does not match the cached record's `projectId`, this method fails safely
+   * by returning `null` without consuming or deleting the cached record.
    */
   async loadValidCachedProxyBlob(
     asset: MediaAsset,
-    options?: { projectId?: string; signal?: AbortSignal }
+    options: LoadCachedProxyOptions
   ): Promise<{ blob: Blob; status: ProxyAssetStatus } | null> {
     const signal = options?.signal;
-    const expectedProjectId = options?.projectId;
+    const expectedProjectId =
+      typeof options?.projectId === 'string' ? options.projectId.trim() : '';
 
-    if (signal?.aborted) {
+    // Fail safely when project ownership cannot be established or operation is aborted.
+    if (!expectedProjectId || signal?.aborted) {
       return null;
     }
 
@@ -694,8 +705,11 @@ export class ProxyMediaManager {
       return null;
     }
 
-    // Never consume or delete a cached proxy belonging to another project.
-    if (expectedProjectId && cached.projectId !== expectedProjectId) {
+    const cachedProjectId =
+      typeof cached.projectId === 'string' ? cached.projectId.trim() : '';
+
+    // Never consume or delete a cached proxy belonging to another or unknown project.
+    if (!cachedProjectId || cachedProjectId !== expectedProjectId) {
       return null;
     }
 
@@ -705,7 +719,7 @@ export class ProxyMediaManager {
       }
       await this.deps.deleteLocalProxyBlobIfMatches(
         asset.id,
-        cached.projectId,
+        expectedProjectId,
         cached.sourceFingerprint,
         cached.writeToken
       );
@@ -729,14 +743,25 @@ export class ProxyMediaManager {
   }
 
   /**
-   * Restores a valid cached proxy from IndexedDB if its sourceFingerprint matches.
-   * Automatically deletes & invalidates stale proxies when source media has changed.
+   * Restores a valid cached proxy from IndexedDB if its projectId and
+   * sourceFingerprint match. Automatically deletes & invalidates stale proxies
+   * belonging to the same project when source media has changed.
+   * Fails safely without side effects if project ownership is missing/unknown.
    */
   async restoreCachedProxy(
     asset: MediaAsset,
-    options?: { projectId?: string; signal?: AbortSignal }
+    options: LoadCachedProxyOptions
   ): Promise<{ proxyObjectUrl: string; status: ProxyAssetStatus } | null> {
-    const valid = await this.loadValidCachedProxyBlob(asset, options);
+    const expectedProjectId =
+      typeof options?.projectId === 'string' ? options.projectId.trim() : '';
+    if (!expectedProjectId || options?.signal?.aborted) {
+      return null;
+    }
+
+    const valid = await this.loadValidCachedProxyBlob(asset, {
+      projectId: expectedProjectId,
+      signal: options?.signal,
+    });
     if (options?.signal?.aborted) {
       return null;
     }
@@ -800,7 +825,7 @@ export class ProxyMediaManager {
     void this.drainQueue();
   }
 
-  private async cleanupCancelledSavedProxy(
+  private async cleanupSavedProxyByToken(
     mediaId: string,
     projectId: string,
     sourceFingerprint: string,
@@ -815,7 +840,7 @@ export class ProxyMediaManager {
         writeToken
       );
     } catch {
-      // Best-effort cleanup must never block queue resumption
+      // Best-effort token-scoped cleanup must never mask the original error or stall queue resumption
     }
   }
 
@@ -914,25 +939,50 @@ export class ProxyMediaManager {
                     } else {
                       const writeToken = this.deps.createWriteToken();
                       pendingSaveWriteToken = writeToken;
-                      await this.deps.saveLocalProxyBlob({
-                        mediaId: job.asset.id,
-                        projectId: job.projectId,
-                        sourceFingerprint: fingerprint,
-                        resolution: '480p',
-                        source: 'free-cloud-ffmpeg',
-                        mimeType: proxyBlob.type || 'video/mp4',
-                        blob: proxyBlob,
-                        sizeBytes: proxyBlob.size,
-                        writeToken,
-                      });
+                      try {
+                        await this.deps.saveLocalProxyBlob({
+                          mediaId: job.asset.id,
+                          projectId: job.projectId,
+                          sourceFingerprint: fingerprint,
+                          resolution: '480p',
+                          source: 'free-cloud-ffmpeg',
+                          mimeType: proxyBlob.type || 'video/mp4',
+                          blob: proxyBlob,
+                          sizeBytes: proxyBlob.size,
+                          writeToken,
+                        });
+                      } catch (saveErr) {
+                        // The save promise has settled with rejection. Retain
+                        // pendingSaveWriteToken until token-scoped recovery
+                        // completes so a post-commit rejection removes only
+                        // this exact cloud record and never a newer tab's row.
+                        try {
+                          await this.cleanupSavedProxyByToken(
+                            job.asset.id,
+                            job.projectId,
+                            fingerprint,
+                            writeToken
+                          );
+                        } finally {
+                          if (pendingSaveWriteToken === writeToken) {
+                            pendingSaveWriteToken = null;
+                          }
+                        }
+                        throw saveErr;
+                      }
                       if (abort.signal.aborted) {
-                        pendingSaveWriteToken = null;
-                        await this.cleanupCancelledSavedProxy(
-                          job.asset.id,
-                          job.projectId,
-                          fingerprint,
-                          writeToken
-                        );
+                        try {
+                          await this.cleanupSavedProxyByToken(
+                            job.asset.id,
+                            job.projectId,
+                            fingerprint,
+                            writeToken
+                          );
+                        } finally {
+                          if (pendingSaveWriteToken === writeToken) {
+                            pendingSaveWriteToken = null;
+                          }
+                        }
                         cloudHandled = true;
                       } else {
                         const proxyUrl = this.deps.createObjectURL(proxyBlob);
@@ -954,13 +1004,18 @@ export class ProxyMediaManager {
                           });
                           if (abort.signal.aborted) {
                             this.revokeProxyUrl(job.asset.id);
-                            pendingSaveWriteToken = null;
-                            await this.cleanupCancelledSavedProxy(
-                              job.asset.id,
-                              job.projectId,
-                              fingerprint,
-                              writeToken
-                            );
+                            try {
+                              await this.cleanupSavedProxyByToken(
+                                job.asset.id,
+                                job.projectId,
+                                fingerprint,
+                                writeToken
+                              );
+                            } finally {
+                              if (pendingSaveWriteToken === writeToken) {
+                                pendingSaveWriteToken = null;
+                              }
+                            }
                           } else {
                             pendingSaveWriteToken = null;
                             job.onReady(proxyUrl, '480p', fingerprint);
@@ -970,13 +1025,18 @@ export class ProxyMediaManager {
                           if (abort.signal.aborted) {
                             if (pendingSaveWriteToken) {
                               const tokenToClean = pendingSaveWriteToken;
-                              pendingSaveWriteToken = null;
-                              await this.cleanupCancelledSavedProxy(
-                                job.asset.id,
-                                job.projectId,
-                                fingerprint,
-                                tokenToClean
-                              );
+                              try {
+                                await this.cleanupSavedProxyByToken(
+                                  job.asset.id,
+                                  job.projectId,
+                                  fingerprint,
+                                  tokenToClean
+                                );
+                              } finally {
+                                if (pendingSaveWriteToken === tokenToClean) {
+                                  pendingSaveWriteToken = null;
+                                }
+                              }
                             }
                           } else {
                             pendingSaveWriteToken = null;
@@ -996,19 +1056,36 @@ export class ProxyMediaManager {
               if (abort.signal.aborted || isAbortError(cloudErr)) {
                 if (pendingSaveWriteToken) {
                   const tokenToClean = pendingSaveWriteToken;
-                  pendingSaveWriteToken = null;
-                  await this.cleanupCancelledSavedProxy(
+                  try {
+                    await this.cleanupSavedProxyByToken(
+                      job.asset.id,
+                      job.projectId,
+                      fingerprint,
+                      tokenToClean
+                    );
+                  } finally {
+                    if (pendingSaveWriteToken === tokenToClean) {
+                      pendingSaveWriteToken = null;
+                    }
+                  }
+                }
+                cloudHandled = true;
+              } else if (pendingSaveWriteToken) {
+                // Defensive token-scoped recovery if a cloud error occurred while a
+                // cloud write token was still pending; clear only after cleanup completes.
+                const tokenToClean = pendingSaveWriteToken;
+                try {
+                  await this.cleanupSavedProxyByToken(
                     job.asset.id,
                     job.projectId,
                     fingerprint,
                     tokenToClean
                   );
+                } finally {
+                  if (pendingSaveWriteToken === tokenToClean) {
+                    pendingSaveWriteToken = null;
+                  }
                 }
-                cloudHandled = true;
-              } else {
-                // Cloud request/save failed without cancellation — clear any stale
-                // cloud writeToken before falling back to local transcoding.
-                pendingSaveWriteToken = null;
               }
               // Otherwise gracefully fall back to local browser proxy generation below
             }
@@ -1075,25 +1152,46 @@ export class ProxyMediaManager {
           }
           const writeToken = this.deps.createWriteToken();
           pendingSaveWriteToken = writeToken;
-          await this.deps.saveLocalProxyBlob({
-            mediaId: job.asset.id,
-            projectId: job.projectId,
-            sourceFingerprint: fingerprint,
-            resolution: job.targetResolution,
-            source: 'local-transcode',
-            mimeType: localProxy.mimeType,
-            blob: localProxy.blob,
-            sizeBytes: localProxy.blob.size,
-            writeToken,
-          });
+          try {
+            await this.deps.saveLocalProxyBlob({
+              mediaId: job.asset.id,
+              projectId: job.projectId,
+              sourceFingerprint: fingerprint,
+              resolution: job.targetResolution,
+              source: 'local-transcode',
+              mimeType: localProxy.mimeType,
+              blob: localProxy.blob,
+              sizeBytes: localProxy.blob.size,
+              writeToken,
+            });
+          } catch (saveErr) {
+            try {
+              await this.cleanupSavedProxyByToken(
+                job.asset.id,
+                job.projectId,
+                fingerprint,
+                writeToken
+              );
+            } finally {
+              if (pendingSaveWriteToken === writeToken) {
+                pendingSaveWriteToken = null;
+              }
+            }
+            throw saveErr;
+          }
           if (abort.signal.aborted) {
-            pendingSaveWriteToken = null;
-            await this.cleanupCancelledSavedProxy(
-              job.asset.id,
-              job.projectId,
-              fingerprint,
-              writeToken
-            );
+            try {
+              await this.cleanupSavedProxyByToken(
+                job.asset.id,
+                job.projectId,
+                fingerprint,
+                writeToken
+              );
+            } finally {
+              if (pendingSaveWriteToken === writeToken) {
+                pendingSaveWriteToken = null;
+              }
+            }
             continue;
           }
 
@@ -1113,13 +1211,18 @@ export class ProxyMediaManager {
             });
             if (abort.signal.aborted) {
               this.revokeProxyUrl(job.asset.id);
-              pendingSaveWriteToken = null;
-              await this.cleanupCancelledSavedProxy(
-                job.asset.id,
-                job.projectId,
-                fingerprint,
-                writeToken
-              );
+              try {
+                await this.cleanupSavedProxyByToken(
+                  job.asset.id,
+                  job.projectId,
+                  fingerprint,
+                  writeToken
+                );
+              } finally {
+                if (pendingSaveWriteToken === writeToken) {
+                  pendingSaveWriteToken = null;
+                }
+              }
               continue;
             }
             pendingSaveWriteToken = null;
@@ -1135,13 +1238,18 @@ export class ProxyMediaManager {
           if (abort.signal.aborted || isAbortError(err)) {
             if (pendingSaveWriteToken) {
               const tokenToClean = pendingSaveWriteToken;
-              pendingSaveWriteToken = null;
-              await this.cleanupCancelledSavedProxy(
-                job.asset.id,
-                job.projectId,
-                fingerprint,
-                tokenToClean
-              );
+              try {
+                await this.cleanupSavedProxyByToken(
+                  job.asset.id,
+                  job.projectId,
+                  fingerprint,
+                  tokenToClean
+                );
+              } finally {
+                if (pendingSaveWriteToken === tokenToClean) {
+                  pendingSaveWriteToken = null;
+                }
+              }
             }
             continue;
           }
